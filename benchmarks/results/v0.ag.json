@@ -1,0 +1,156 @@
+{
+  "epoxite": "Epoxite 0.ag \u2014 dependency-free terminal binary inspector / Rust editor",
+  "kernel": "7.1.13-p1-asahi-dist",
+  "architecture": "aarch64",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01) (gentoo)",
+  "python": "3.14.7",
+  "logical_cpus": 8,
+  "repetitions": 5,
+  "epoxite_bytes": 1053472,
+  "epoxite_sha256": "805d843e729a77b069a41f854476feb7796dd04a7e370b115103b1d40ae23239",
+  "profiles": {
+    "c-debug": {
+      "input_bytes": 73880,
+      "input_sha256": "c342106e9778f80c6a2e99a39b2d8572ad940565f283612331a00964d531f735",
+      "passed": 12,
+      "dump_rust": {
+        "median_ms": 33.318,
+        "samples_ms": [
+          34.943,
+          33.318,
+          33.304,
+          33.344,
+          33.305
+        ]
+      }
+    },
+    "c-release-stripped": {
+      "input_bytes": 67616,
+      "input_sha256": "edc04cbeb1f994e368e8961b6c824fde0c27515f4fd76ebc10558ccb94a93e6e",
+      "passed": 12,
+      "dump_rust": {
+        "median_ms": 33.341,
+        "samples_ms": [
+          33.342,
+          33.312,
+          33.321,
+          33.358,
+          33.341
+        ]
+      }
+    },
+    "cpp-debug": {
+      "input_bytes": 103664,
+      "input_sha256": "30dcad85f8f73953ce77118be89cabff90e506e096aa6145f589fb15d9165dba",
+      "passed": 12,
+      "dump_rust": {
+        "median_ms": 33.325,
+        "samples_ms": [
+          33.327,
+          33.325,
+          33.316,
+          31.853,
+          34.798
+        ]
+      }
+    },
+    "cpp-release-stripped": {
+      "input_bytes": 67616,
+      "input_sha256": "452465206a058ef4ac7090e53bc5f6ea9e2529725c0ac12eb3706f021f119add",
+      "passed": 12,
+      "dump_rust": {
+        "median_ms": 66.558,
+        "samples_ms": [
+          66.54,
+          114.022,
+          65.961,
+          116.717,
+          66.558
+        ]
+      }
+    },
+    "rust-debug": {
+      "input_bytes": 598232,
+      "input_sha256": "6be093847a165403436845d81ff476593367a223079d90b997fe5546011752a5",
+      "passed": 12,
+      "dump_rust": {
+        "median_ms": 33.287,
+        "samples_ms": [
+          33.287,
+          33.323,
+          33.311,
+          31.768,
+          31.826
+        ]
+      }
+    },
+    "rust-release-stripped": {
+      "input_bytes": 332680,
+      "input_sha256": "b237ca055f6e9af53e82423bac10d4a628abd3ee232957f72b8385af3550b3a6",
+      "passed": 12,
+      "dump_rust": {
+        "median_ms": 33.327,
+        "samples_ms": [
+          33.334,
+          33.304,
+          33.327,
+          33.314,
+          33.329
+        ]
+      }
+    },
+    "go-debug": {
+      "input_bytes": 2279360,
+      "input_sha256": "64709daa91140289c0868bff9bb42be37d629538e748d6583c27d57d6c5f96f1",
+      "passed": 12,
+      "dump_rust": {
+        "median_ms": 16.071,
+        "samples_ms": [
+          31.684,
+          15.917,
+          34.107,
+          16.071,
+          15.806
+        ]
+      }
+    },
+    "go-release-stripped": {
+      "input_bytes": 1548184,
+      "input_sha256": "d06e849f0d53169eb2beeb1c666fc2eb7261d9c5004b0591ea4e1a8f310e7be6",
+      "passed": 12,
+      "dump_rust": {
+        "median_ms": 33.336,
+        "samples_ms": [
+          33.281,
+          33.336,
+          33.337,
+          33.404,
+          33.233
+        ]
+      }
+    }
+  },
+  "merged_cases_passed": 12,
+  "merge_all": {
+    "median_ms": 66.514,
+    "samples_ms": [
+      66.669,
+      116.824,
+      66.514,
+      63.947,
+      66.055
+    ]
+  },
+  "merged_execution": {
+    "median_ms": 11.479,
+    "samples_ms": [
+      12.953,
+      10.247,
+      8.0,
+      13.333,
+      11.479
+    ],
+    "input_bytes": 4194304,
+    "mib_per_second": 348.46
+  }
+}

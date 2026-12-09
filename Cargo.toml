@@ -1,0 +1,16 @@
+[package]
+license = "GPL-3.0-only"
+name = "epoxite"
+version = "0.42.0"
+edition = "2021"
+
+description = "Keyboard-first, dependency-free terminal binary inspector and editable Rust recovery workspace"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = true
