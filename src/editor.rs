@@ -1,15 +1,16 @@
 //! Minimal line buffer with bounded snapshot undo groups.
 //! Each uninterrupted run of inserted characters shares an undo step.
+use std::rc::Rc;
 #[derive(Clone, Debug)]
 struct Snapshot {
-    lines: Vec<String>,
+    lines: Vec<Rc<String>>,
     row: usize,
     col: usize,
 }
 
 #[derive(Debug)]
 pub struct Editor {
-    pub lines: Vec<String>,
+    pub lines: Vec<Rc<String>>,
     pub row: usize,
     pub col: usize,
     pub scroll: usize,
@@ -22,11 +23,19 @@ pub struct Editor {
 
 impl Editor {
     pub fn from_text(source: &str, dirty: bool) -> Self {
-        let lines = source.split('\n').map(str::to_string).collect();
+        let lines = source.split('\n').map(|line| Rc::new(line.to_owned())).collect();
         Self { lines, row: 0, col: 0, scroll: 0, scroll_x: 0,
             dirty, undo: Vec::new(), redo: Vec::new(), grouped: false }
     }
-    pub fn text(&self) -> String { self.lines.join("\n") }
+    pub fn text(&self) -> String {
+        let size = self.lines.iter().map(|line| line.len()).sum::<usize>() + self.lines.len().saturating_sub(1);
+        let mut text = String::with_capacity(size);
+        for (index, line) in self.lines.iter().enumerate() {
+            if index > 0 { text.push('\n'); }
+            text.push_str(line);
+        }
+        text
+    }
     pub fn break_group(&mut self) { self.grouped = false; }
     fn snapshot(&self) -> Snapshot {
         Snapshot { lines: self.lines.clone(), row: self.row, col: self.col }
@@ -85,7 +94,7 @@ impl Editor {
         if ch == '\n' { self.newline(); return; }
         self.before_edit();
         let idx = Self::byte_at(&self.lines[self.row], self.col);
-        self.lines[self.row].insert(idx, ch);
+        Rc::make_mut(&mut self.lines[self.row]).insert(idx, ch);
         self.col += 1;
     }
     pub fn insert_str(&mut self, text: &str) {
@@ -97,9 +106,9 @@ impl Editor {
         self.break_group();
         self.before_edit();
         let idx = Self::byte_at(&self.lines[self.row], self.col);
-        let suffix = self.lines[self.row].split_off(idx);
+        let suffix = Rc::make_mut(&mut self.lines[self.row]).split_off(idx);
         self.row += 1; self.col = 0;
-        self.lines.insert(self.row, suffix);
+        self.lines.insert(self.row, Rc::new(suffix));
         self.break_group();
     }
     pub fn backspace(&mut self) {
@@ -108,13 +117,13 @@ impl Editor {
         if self.col > 0 {
             let end = Self::byte_at(&self.lines[self.row], self.col);
             let start = Self::byte_at(&self.lines[self.row], self.col - 1);
-            self.lines[self.row].replace_range(start..end, "");
+            Rc::make_mut(&mut self.lines[self.row]).replace_range(start..end, "");
             self.col -= 1;
         } else {
             let removed = self.lines.remove(self.row);
             self.row -= 1;
             self.col = self.current_len();
-            self.lines[self.row].push_str(&removed);
+            Rc::make_mut(&mut self.lines[self.row]).push_str(&removed);
         }
     }
     pub fn delete(&mut self) {
@@ -123,10 +132,10 @@ impl Editor {
         if self.col < self.current_len() {
             let start = Self::byte_at(&self.lines[self.row], self.col);
             let end = Self::byte_at(&self.lines[self.row], self.col + 1);
-            self.lines[self.row].replace_range(start..end, "");
+            Rc::make_mut(&mut self.lines[self.row]).replace_range(start..end, "");
         } else {
             let next = self.lines.remove(self.row + 1);
-            self.lines[self.row].push_str(&next);
+            Rc::make_mut(&mut self.lines[self.row]).push_str(&next);
         }
     }
     pub fn undo(&mut self) -> bool {
@@ -173,7 +182,7 @@ impl Editor {
         if self.col >= self.scroll_x + width { self.scroll_x = self.col + 1 - width; }
     }
     pub fn line(&self) -> String {
-        self.lines.get(self.row).cloned().unwrap_or_default()
+        self.lines.get(self.row).map(|line| line.as_ref().clone()).unwrap_or_default()
     }
 }
 
@@ -191,6 +200,19 @@ mod tests {
         assert!(b.redo());
         assert_eq!(b.text(), "a🙂!b");
     }
+    #[test]
+    fn history_shares_untouched_lines() {
+        let mut editor = Editor::from_text("first\nsecond", false);
+        editor.insert('x');
+        assert!(Rc::ptr_eq(&editor.lines[1], &editor.undo[0].lines[1]));
+        editor.break_group();
+        editor.insert('y');
+        assert!(editor.undo());
+        assert_eq!(editor.text(), "xfirst\nsecond");
+        assert!(editor.redo());
+        assert_eq!(editor.text(), "xyfirst\nsecond");
+    }
+
     #[test]
     fn split_join_lines() {
         let mut b = Editor::from_text("foo", false);

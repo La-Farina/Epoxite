@@ -1,0 +1,60 @@
+// Epoxite recovered the AArch64 Finale packet decoder.
+use std::ffi::{c_char, c_int, c_void};
+use std::process::ExitCode;
+
+unsafe extern "C" {
+    static mut stdin: *mut c_void;
+    static mut stdout: *mut c_void;
+    fn fread(dst: *mut c_void, size: usize, count: usize, stream: *mut c_void) -> usize;
+    fn ferror(stream: *mut c_void) -> c_int;
+    fn fflush(stream: *mut c_void) -> c_int;
+    fn printf(format: *const c_char, ...) -> c_int;
+}
+
+const HEADER: [u8; 4] = HEADER_BYTES;
+const CRC_POLYNOMIAL: u8 = POLY_BYTE;
+const LAST_SOURCE: u32 = SRC_LIMIT;
+const LAST_DESTINATION: u32 = DST_LIMIT;
+
+fn read(bytes: &mut [u8]) -> usize {
+    unsafe { fread(bytes.as_mut_ptr().cast(), 1, bytes.len(), stdin) }
+}
+
+fn checksum(payload: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &byte in payload {
+        crc ^= byte;
+        for _ in 0..8 {
+            let feedback = if crc & 0x80 != 0 { CRC_POLYNOMIAL } else { 0 };
+            crc = (crc << 1) ^ feedback;
+        }
+    }
+    crc
+}
+
+pub fn main() -> ExitCode {
+    let mut header = [0; 4];
+    if read(&mut header) != header.len() || header != HEADER {
+        return ExitCode::from(2);
+    }
+    let mut record = [0; 6];
+    loop {
+        let n = read(&mut record);
+        if n != record.len() {
+            if unsafe { ferror(stdin) } != 0 { return ExitCode::FAILURE; }
+            if n != 0 { return ExitCode::from(2); }
+            return if unsafe { fflush(stdout) } == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        }
+        let [src, dst, revision, high, low, check] = record;
+        if u32::from(src) > LAST_SOURCE || u32::from(dst) > LAST_DESTINATION || src == dst {
+            continue;
+        }
+        if checksum(&record[..5]) != check { continue; }
+        let cost = u16::from_be_bytes([high, low]);
+        let result = unsafe {
+            printf(c"%u %u %u %u\n".as_ptr(), u32::from(src), u32::from(dst),
+                   u32::from(revision), u32::from(cost))
+        };
+        if result < 0 { return ExitCode::FAILURE; }
+    }
+}

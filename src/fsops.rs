@@ -14,10 +14,6 @@ pub struct Entry {
     pub line: Option<usize>,
 }
 
-fn hidden_name(path: &Path) -> bool {
-    path.file_name().and_then(|s| s.to_str()).map(|s| s.starts_with('.')).unwrap_or(false)
-}
-
 pub fn directory(path: &Path, filter: &str) -> io::Result<Vec<Entry>> {
     let mut list = Vec::new();
     if let Some(parent) = path.parent() {
@@ -212,7 +208,6 @@ pub fn search_code(root: &Path, query: &str) -> Vec<Entry> {
     results
 }
 
-pub fn is_hidden(path: &Path) -> bool { hidden_name(path) }
 
 #[cfg(test)]
 mod tests {

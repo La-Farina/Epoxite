@@ -1,6 +1,11 @@
 //! Epoxite: a small terminal-first binary inspector and editable Rust workspace.
 //! Rust standard library only. Binary recovery is experimental and conservative.
 mod binary;
+mod finale_decoder;
+mod finale_revisions;
+mod finale_routes;
+mod finale_tail;
+mod to_rust;
 mod decompile_aarch64_fibonacci_region;
 mod decompile_aarch64_byte_update;
 mod decompile_aarch64_byte_main;
@@ -119,7 +124,7 @@ struct Options {
     stack_map_at: Option<u64>,
 }
 fn usage() {
-    println!("Epoxite 0.ag — dependency-free terminal binary inspector / Rust editor\n\n\
+    println!("Epoxite 1.0a — dependency-free terminal binary inspector / Rust editor\n\n\
 Usage: epoxite [FILE] [OPTIONS]\n\n\
   FILE                 ELF executable, raw binary, PE/Mach-O or text file\n\
   --raw ARCH           Treat FILE as machine code (x86_64, x86, aarch64, ...)\n\
@@ -144,6 +149,7 @@ Usage: epoxite [FILE] [OPTIONS]\n\n\
   --symbolic-arrays ADDRESS  Show symbolic base/index expressions and SSA provenance\n\
   --provenance ADDRESS   Show must-proven pointer origins and uncertainty sources\n\
   --bounds ADDRESS       Check scalar index ranges and active stack-frame containment\n\
+  --to-rust BINARY [-o FILE]   Write a standalone Rust program
   --merge-rust BIN BIN...     Merge matching Test 4 binaries into standalone Rust
   --loop-bounds ADDRESS  Recover strictly guarded loop index ranges\n\
   --path-bounds ADDRESS  Trace scalar stack accesses across AArch64 paths\n\
@@ -690,10 +696,10 @@ impl App {
     fn draw(&mut self, renderer: &mut Renderer) -> io::Result<()> {
         let (width, height) = term::dimensions();
         let mut screen = Screen::new(width, height);
-        screen.fill(Rect { x: 0, y: 0, w: width, h: 1 }, 236);
-        screen.put(1, 0, "EPOXITE", 121, 236, 7);
+        screen.fill(Rect { x: 0, y: 0, w: width, h: 1 }, None);
+        screen.put(1, 0, "EPOXITE", 121, None, 7);
         let format = self.bin.as_ref().map(|b| format!("{} / {}", b.format, b.arch)).unwrap_or_else(|| "No binary".into());
-        screen.put(12, 0, &format, 109, 236, width.saturating_sub(13));
+        screen.put(12, 0, &format, 109, None, width.saturating_sub(13));
         let top = 1;
         let pane_h = height.saturating_sub(4);
         if width < 82 || self.full.is_some() {
@@ -713,10 +719,10 @@ impl App {
             Mode::ConfirmQuit | Mode::ConfirmDelete => "CONFIRM",
         };
         let dirty = if self.rust.dirty || self.asm.dirty { " *unsaved*" } else { "" };
-        screen.fill(Rect { x: 0, y: height - 3, w: width, h: 3 }, 236);
-        screen.put(1, height - 3, &format!("{} | {}{} | {}", mode, self.focus.name(), dirty, self.status), 253, 236, width.saturating_sub(2));
+        screen.fill(Rect { x: 0, y: height - 3, w: width, h: 3 }, None);
+        screen.put(1, height - 3, &format!("{} | {}{} | {}", mode, self.focus.name(), dirty, self.status), 253, None, width.saturating_sub(2));
         let help = "1/2/3 focus  !/@/# full  w edit  Esc normal  s save  q quit  / search  t trash";
-        screen.put(1, height - 2, help, 110, 236, width.saturating_sub(2));
+        screen.put(1, height - 2, help, 110, None, width.saturating_sub(2));
         match self.mode {
             Mode::Prompt(p) => {
                 let label = match p {
@@ -724,17 +730,17 @@ impl App {
                     Prompt::ContentSearch => "Search code in files ? ",
                     Prompt::NewFile => "New file: ", Prompt::NewFolder => "New folder: ",
                 };
-                screen.put(1, height - 1, &format!("{}{}█", label, self.prompt), 121, 236, width.saturating_sub(2));
+                screen.put(1, height - 1, &format!("{}{}█", label, self.prompt), 121, None, width.saturating_sub(2));
             }
             Mode::ConfirmQuit => screen.put(1, height - 1,
-                "Quit Epoxite? [s] Save & Quit  [d/q] Quit Without Saving  [Esc] Cancel", 221, 236, width.saturating_sub(2)),
+                "Quit Epoxite? [s] Save & Quit  [d/q] Quit Without Saving  [Esc] Cancel", 221, None, width.saturating_sub(2)),
             Mode::ConfirmDelete => {
                 let file = self.deletion.as_ref().map(|e| e.path.display().to_string()).unwrap_or_default();
-                screen.put(1, height - 1, &format!("PERMANENT DELETE {} ? [y] Yes [n/Esc] No", file), 203, 236, width.saturating_sub(2));
+                screen.put(1, height - 1, &format!("PERMANENT DELETE {} ? [y] Yes [n/Esc] No", file), 203, None, width.saturating_sub(2));
             }
-            Mode::Write => screen.put(1, height - 1, "WRITE: type freely | Enter newline | Esc normal | then s to save", 121, 236, width.saturating_sub(2)),
+            Mode::Write => screen.put(1, height - 1, "WRITE: type freely | Enter newline | Esc normal | then s to save", 121, None, width.saturating_sub(2)),
             Mode::Normal => screen.put(1, height - 1,
-                "h/j/k/l navigate | c copy | p paste | U undo | R redo | Files: n N d D ?", 151, 236, width.saturating_sub(2)),
+                "h/j/k/l navigate | c copy | p paste | U undo | R redo | Files: n N d D ?", 151, None, width.saturating_sub(2)),
         }
         renderer.draw(screen)
     }
@@ -749,7 +755,7 @@ impl App {
                 screen.frame(rect, &heading, focused);
                 if let Some(f) = current {
                     let caption = format!("{} @ 0x{:x}  h/l: function", f.name, f.address);
-                    screen.put(rect.x + 2, rect.y + 1, &caption, 180, if focused {235} else {234}, rect.w.saturating_sub(4));
+                    screen.put(rect.x + 2, rect.y + 1, &caption, 180, None, rect.w.saturating_sub(4));
                 }
                 let area = Rect { x: rect.x + 1, y: rect.y + 2, w: rect.w.saturating_sub(2), h: rect.h.saturating_sub(3) };
                 draw_editor(screen, &mut self.asm, area, focused, self.mode == Mode::Write, false);
@@ -763,7 +769,7 @@ impl App {
             Pane::Files => {
                 let name = match self.explorer.view { ExplorerView::Directory => "FILE EXPLORER", ExplorerView::Trash => "TRASH", ExplorerView::Contents => "CODE RESULTS" };
                 screen.frame(rect, name, focused);
-                let bg = if focused { 235 } else { 234 };
+                let bg = None;
                 let label = if self.explorer.view == ExplorerView::Trash { "[Epoxite trash]".into() }
                     else { self.explorer.dir.display().to_string() };
                 screen.put(rect.x + 2, rect.y + 1, &label, 109, bg, rect.w.saturating_sub(4));
@@ -776,7 +782,7 @@ impl App {
                     let idx = self.explorer.scroll + i;
                     let Some(entry) = self.explorer.items.get(idx) else { break; };
                     let highlight = focused && self.explorer.selected == idx;
-                    let row_bg = if highlight { 24 } else { bg };
+                    let row_bg = if highlight { Some(24) } else { bg };
                     let content = Rect { x: rect.x + 1, y: rect.y + 2 + i, w: rect.w.saturating_sub(2), h: 1 };
                     if highlight { screen.fill(content, row_bg); }
                     let icon = if entry.is_dir { "+" } else if entry.line.is_some() { ":" } else { "-" };
@@ -793,7 +799,7 @@ fn draw_editor(screen: &mut Screen, e: &mut Editor, rect: Rect, focused: bool, w
     let gutter = if rust && rect.w > 14 { 5 } else { 0 };
     let text_w = rect.w.saturating_sub(gutter + 1);
     e.ensure_visible(rect.h, text_w);
-    let bg = if focused { 235 } else { 234 };
+    let bg = None;
     for i in 0..rect.h {
         let index = e.scroll + i;
         let Some(line) = e.lines.get(index) else { continue; };
@@ -865,15 +871,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if opt.inspect || opt.dump_rust || opt.dump_raw || opt.calls || opt.audit || opt.graph || opt.print_strings || opt.entry_main || opt.cfg_at.is_some() || opt.cfg_dot_at.is_some() || (opt.dataflow_at.is_some() || opt.ssa_at.is_some() || opt.bench_at.is_some() || (opt.stack_at.is_some() || opt.memory_ir_at.is_some() || (opt.rust_fragments_at.is_some() || (opt.array_ir_at.is_some() || (opt.symbolic_arrays_at.is_some() || (opt.provenance_at.is_some() || (opt.bounds_at.is_some() || opt.loop_bounds_at.is_some() || opt.path_bounds_at.is_some() || opt.stack_map_at.is_some()))))))) {
         let path = opt.file.as_deref().ok_or("missing file")?;
         let bin = BinaryInfo::open(path, opt.raw_arch.as_deref(), opt.base)?;
+        let mut clean_dump = None;
+        let mut raw_dump = None;
         if opt.inspect {
-            let (_, clean_count) = bin.generated_source();
-            let (_, raw_count) = bin.generated_source_raw();
+            let (source, clean_count) = bin.generated_source();
+            if opt.dump_rust { clean_dump = Some(source); } else { drop(source); }
+            let (source, raw_count) = bin.generated_source_raw();
+            if opt.dump_raw { raw_dump = Some(source); } else { drop(source); }
             println!("file: {}\nformat: {}\narchitecture: {}\nentry: 0x{:x}\nfunctions / ranges: {}\nreadable recovered: {}\nraw recovered: {}\nread truncated: {}",
                 path.display(), bin.format, bin.arch, bin.entry, bin.funcs.len(), clean_count, raw_count, bin.truncated);
             for f in bin.funcs.iter().take(20) { println!("  0x{:x} {:>5} {}", f.address, f.size, f.name); }
         }
-        if opt.dump_rust { print!("{}", bin.generated_source().0); }
-        if opt.dump_raw { print!("{}", bin.generated_source_raw().0); }
+        if opt.dump_rust { print!("{}", clean_dump.unwrap_or_else(|| bin.generated_source().0)); }
+        if opt.dump_raw { print!("{}", raw_dump.unwrap_or_else(|| bin.generated_source_raw().0)); }
         if opt.calls { print!("{}", decompile_aarch64_calls::report(&bin)); }
         if opt.audit { print!("{}", program_analysis::report(&bin)); }
         if opt.graph { print!("{}", program_analysis::graph_dot(&bin)); }
@@ -937,6 +947,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--to-rust")) {
+        if let Err(error) = to_rust::run(std::env::args_os().skip(2)) {
+            eprintln!("epoxite: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--merge-rust")) {
         let status = std::process::Command::new("python3")
             .args(["-I", "-S", "-c", include_str!("merge_rust.py"),

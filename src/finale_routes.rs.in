@@ -1,0 +1,70 @@
+// Epoxite recovered the Finale AArch64 shortest-path stage.
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::io::{self, Read, Write};
+use std::iter::Peekable;
+use std::process::ExitCode;
+
+const STOPS: usize = 16;
+const MAX_SOURCE: i32 = SRC_LIMIT;
+const MAX_DESTINATION: i32 = DST_LIMIT;
+const MAX_COST: i32 = COST_LIMIT;
+
+// Formatted integer extraction stops at the first missing or invalid field.
+fn integer(input: &mut Peekable<impl Iterator<Item = u8>>) -> Option<i32> {
+    while input.peek().is_some_and(|b| b.is_ascii_whitespace() || *b == 11) { input.next(); }
+    let negative = match input.peek() {
+        Some(b'-') => { input.next(); true }
+        Some(b'+') => { input.next(); false }
+        _ => false,
+    };
+    let mut value = 0i64;
+    let mut digits = false;
+    while let Some(&b) = input.peek() {
+        if !b.is_ascii_digit() { break; }
+        input.next();
+        digits = true;
+        value = value * 10 + i64::from(b - b'0');
+        if value > i64::from(i32::MAX) + i64::from(negative as u8) { return None; }
+    }
+    digits.then_some(if negative { -value } else { value }).map(|n| n as i32)
+}
+
+fn shortest_paths(edges: &[Vec<(usize, i32)>; STOPS]) -> [i32; STOPS] {
+    let mut distance = [i32::MAX; STOPS];
+    let mut queue = BinaryHeap::new();
+    distance[0] = 0;
+    queue.push(Reverse((0, 0usize)));
+    while let Some(Reverse((at_cost, from))) = queue.pop() {
+        if at_cost != distance[from] { continue; }
+        for &(to, weight) in &edges[from] {
+            let alternative = at_cost + weight;
+            if alternative < distance[to] {
+                distance[to] = alternative;
+                queue.push(Reverse((alternative, to)));
+            }
+        }
+    }
+    distance
+}
+
+pub fn main() -> ExitCode {
+    let input = io::stdin();
+    let mut bytes = input.lock().bytes().map_while(Result::ok).peekable();
+    let mut edges = std::array::from_fn(|_| Vec::new());
+    while let Some(src) = integer(&mut bytes) {
+        let Some(dst) = integer(&mut bytes) else { break; };
+        let Some(cost) = integer(&mut bytes) else { break; };
+        if !(0..=MAX_SOURCE).contains(&src) || !(0..=MAX_DESTINATION).contains(&dst)
+            || !(1..=MAX_COST).contains(&cost) {
+            return ExitCode::from(2);
+        }
+        edges[src as usize].push((dst as usize, cost));
+    }
+    let mut output = io::stdout().lock();
+    for (stop, cost) in shortest_paths(&edges).into_iter().enumerate().skip(1) {
+        let cost = if cost == i32::MAX { -1 } else { cost };
+        let _ = writeln!(output, "{stop} {cost}");
+    }
+    ExitCode::SUCCESS
+}

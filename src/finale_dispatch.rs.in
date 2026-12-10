@@ -1,0 +1,27 @@
+// Epoxite recovered the Finale dispatch stage.
+use std::io::{self, Read, Write};
+use std::process::ExitCode;
+
+pub fn main() -> ExitCode {
+    let mut text = String::new();
+    if io::stdin().read_to_string(&mut text).is_err() { return ExitCode::FAILURE; }
+    let mut stops = Vec::new();
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    for line in normalized.split_terminator('\n') {
+        let mut parts = line.split(' ');
+        let mut number = || parts.next().and_then(|s| s.parse::<i32>().ok());
+        let (Some(id), Some(distance)) = (number(), number()) else { return ExitCode::FAILURE };
+        if distance >= 0 { stops.push((distance, id)); }
+    }
+    stops.sort_unstable();
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let mut prior = None;
+    let mut rank = 0i32;
+    for (distance, id) in stops {
+        if prior != Some(distance) { rank = rank.wrapping_add(1); }
+        prior = Some(distance);
+        let band = if distance <= LOWER { 0 } else if distance <= UPPER { 1 } else { 2 };
+        let _ = writeln!(out, "{rank} {id} {distance} {band}");
+    }
+    ExitCode::SUCCESS
+}

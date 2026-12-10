@@ -268,7 +268,7 @@ fn q_edge(state:&QState,block:&Block,instructions:&[(u32,u64)],is_taken:bool) ->
         let reg=(last&31) as usize;
         let is32=last & 0x8000_0000==0;
         let notzero=last & 0x0100_0000!=0;
-        let condition=if (notzero==is_taken) {1} else {0};
+        let condition=if notzero == is_taken {1} else {0};
         return q_condition(state,reg,0,is32,condition);
     }
     Some(state.clone())

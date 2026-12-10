@@ -5,7 +5,7 @@
 //! while preserving the original readable-only Rust output.
 use crate::binary::{BinaryInfo, Function};
 use crate::decompile_aarch64_calls::{self, Call};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 
 fn u16_at(data: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(data.get(at..at.checked_add(2)?)?.try_into().ok()?))

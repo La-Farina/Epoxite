@@ -28,11 +28,9 @@ enum Kind {
     Arg(usize), Num(u64), Not(Val), Trunc(Val), Extend(Val),
     Bin(Op, Val, Val), Select(Predicate, Val, Val),
 }
-#[derive(Clone, Debug)]
-struct Node { bits: u8, kind: Kind }
 
 struct Arena {
-    nodes: Vec<Node>,
+    nodes: Vec<Kind>,
     args: [u8; 8], // 0=unused; 32/64=observed width; 255=contradiction
 }
 impl Arena {
@@ -40,10 +38,10 @@ impl Arena {
     fn node(&mut self, bits: u8, kind: Kind) -> Option<Val> {
         if !matches!(bits, 32 | 64) || self.nodes.len() >= MAX_NODES { return None; }
         let id = self.nodes.len();
-        self.nodes.push(Node { bits, kind });
+        self.nodes.push(kind);
         Some(Val { id, bits })
     }
-    fn kind(&self, v: Val) -> &Kind { &self.nodes[v.id].kind }
+    fn kind(&self, v: Val) -> &Kind { &self.nodes[v.id] }
     fn constant(&self, v: Val) -> Option<u64> {
         if let Kind::Num(value) = self.kind(v) { Some(*value) } else { None }
     }

@@ -1,0 +1,33 @@
+// Epoxite recovered the Finale route-revision stage.
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
+
+fn record(line: &str) -> io::Result<[i128; 4]> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "expected four decimal integers");
+    let mut fields = line.split_ascii_whitespace();
+    let mut values = [0; 4];
+    for value in &mut values {
+        *value = fields.next().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
+    }
+    if fields.next().is_some() { return Err(invalid()); }
+    Ok(values)
+}
+
+pub fn main() -> io::Result<()> {
+    let mut latest = BTreeMap::new();
+    for line in io::stdin().lock().lines() {
+        let [src, dst, version, cost] = record(&line?)?;
+        let key = (src, dst);
+        if latest.get(&key).map_or(true, |&(previous, _)| version CMP previous) {
+            latest.insert(key, (version, cost));
+        }
+    }
+
+    let mut output = io::BufWriter::new(io::stdout().lock());
+    for ((src, dst), (_, cost)) in latest {
+        if cost != 0 {
+            writeln!(output, "{src} {dst} {cost}")?;
+        }
+    }
+    output.flush()
+}

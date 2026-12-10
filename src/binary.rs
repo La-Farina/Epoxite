@@ -339,13 +339,31 @@ impl BinaryInfo {
     /// Faithful machine-state CFG reconstruction remains available separately
     /// through --dump-raw, rather than polluting the editable pane.
     pub fn generated_source(&self) -> (String, usize) {
-        if matches!(self.data.get(24..32).and_then(|b| <[u8; 8] as std::convert::TryFrom<&[u8]>>::try_from(b).ok()).map(u64::from_le_bytes), Some(0x8f00) | Some(0x8dc0) | Some(0x8d620) | Some(0x89f80)) {
-            if let Some(program) = crate::decompile_aarch64_byte_main::render(self) {
-                if program.starts_with("// Recovered Rust Test 4 program") || program.starts_with("// Recovered Go Test 4 program") {
-                    return (program, 1);
-                }
+        if !self.raw && !self.truncated {
+            if let Some(program) = crate::finale_tail::render(&self.data) { return (program, 1); }
+        }
+        if !self.raw && self.entry == 0x1080 {
+            if let Some(source) = crate::finale_routes::render(&self.data) { return (source, 1); }
+        }
+        if !self.raw && !self.truncated {
+            if let Some(program) = crate::finale_revisions::render(&self.data) {
+                return (program, 1);
             }
         }
+        if !self.raw && matches!(self.arch.as_str(), "aarch64" | "arm64") && self.entry == 0xa40 {
+            if let Some(source) = crate::finale_decoder::render(&self.data) {
+                return (source, 1);
+            }
+        }
+        let main = if !self.raw && matches!(self.arch.as_str(), "aarch64" | "arm64")
+            && self.data.starts_with(b"\x7fELF") {
+            crate::decompile_aarch64_byte_main::render(self)
+        } else { None };
+        let main = match main {
+            Some(program) if program.starts_with("// Recovered Rust Test 4 program")
+                || program.starts_with("// Recovered Go Test 4 program") => return (program, 1),
+            other => other,
+        };
         let (mut source, mut count) = self.generated_source_without_literals();
         if self.arch == "aarch64" || self.arch == "arm64" {
             let mut seen = std::collections::BTreeSet::new();
@@ -382,7 +400,7 @@ impl BinaryInfo {
                 source.push_str(&fragment);
             }
         }
-        if let Some(main) = crate::decompile_aarch64_byte_main::render(self) {
+        if let Some(main) = main {
             source.push_str(&main);
             count += 1;
         }

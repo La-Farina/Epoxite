@@ -2,7 +2,9 @@
 
 Epoxite is a terminal binary inspector and editable Rust recovery tool. Open an executable to browse machine code, recovered Rust and files side by side. Use the same binary from a shell to inspect a file, dump source or export a Cargo project.
 
-**v0.ag** was tested on AArch64 Gentoo Linux. For one byte-summary program built from C, C++, Rust and Go, each debug and release-stripped executable exported runnable Rust. A separate command combined those eight inputs into one standalone Rust program. Whole-program recovery in this release uses recognizers for specific compiled layouts. A different compiler, program or optimization can produce a partial export.
+**v1.0a** adds standalone Rust recovery for the five-stage Finale route-dispatch benchmark. On Gentoo AArch64, the C, Python, C++, Java and Go stages compiled to five Rust executables whose intermediate and final outputs passed all 14 cases. Across five fresh generations per stage, the slowest observed run took **3.07 ms**, excluding compilation. Recognition depends on the compiled layout.
+
+[Release changes and per-stage timings](docs/releases/v1.0a.md) · [Run the Finale benchmark](benchmarks/finale/README.md)
 
 ## Build and run
 
@@ -18,18 +20,52 @@ cargo build --locked --offline --release
 
 To install the tested executable into a user-owned directory, run `install -Dm755 target/release/epoxite ~/.local/bin/epoxite` and ensure `~/.local/bin` is on PATH.
 
-## Choose an output
+## Command reference
 
-| Goal | Command |
+Prefix each row beginning with `FILE` with `epoxite` and substitute your input path. Function addresses accept decimal or hexadecimal with a `0x` prefix. For example, `epoxite ./program --cfg 0x880` prints the control-flow graph for that function.
+
+| Command or arguments | What it does |
 | --- | --- |
-| Identify a binary and inspect the function list | `epoxite ./program --inspect` |
-| Browse and edit the recovered source | `epoxite ./program` |
-| Write the generated Rust to stdout | `epoxite ./program --dump-rust > recovered.rs` |
-| Generate a Cargo project | `epoxite ./program --export recovered-project` |
-| Combine matching Test 4 binaries | `epoxite --merge-rust path/to/c/test4 path/to/go/test4 -o merged.rs` |
-| See the merge options | `epoxite --merge-rust --help` |
+| `epoxite [FILE]` | Open the TUI with an executable, text file or directory. With no file it starts in the current directory. |
+| `epoxite -h, epoxite --help` | Print usage and keyboard shortcuts. |
+| `epoxite --to-rust FILE [-o NEW.rs]` | Write a standalone program when Epoxite recognizes a complete entry point. Defaults to FILE.rs and requires a new path. |
+| `epoxite --merge-rust BIN BIN…` | Emit one program on stdout from at least two matching Test 4 executables. |
+| `epoxite --merge-rust --help` | List merge options. Use -o or --output NEW.rs to create a file and --io rust, c, cpp or go to select the I/O convention. |
+| `FILE -o DIR, FILE --output DIR` | Choose the recovery workspace for the interactive editor. |
+| `FILE --raw ARCH` | Treat FILE as machine code (x86_64, x86, aarch64, ...). |
+| `FILE --base ADDRESS` | Raw binary load address (hex 0x... or decimal). |
+| `FILE --inspect` | Print detected format, architecture and function count. |
+| `FILE --dump-rust` | Print readable Rust only. |
+| `FILE --dump-raw` | Print low-level recovery including CFG. |
+| `FILE --calls` | Show AArch64 call sites and known targets. |
+| `FILE --audit` | Whole-program function coverage, CFG evidence. |
+| `FILE --graph` | Emit call graph in Graphviz DOT text. |
+| `FILE --strings` | List printable ELF .rodata strings. |
+| `FILE --entry-main` | Resolve AArch64 main from startup/ELF relocation. |
+| `FILE --cfg ADDRESS` | Report AArch64 blocks, loops and cycle regions. |
+| `FILE --cfg-dot ADDRESS` | Export AArch64 basic-block graph as Graphviz DOT. |
+| `FILE --dataflow ADDRESS` | Report conservative AArch64 register values. |
+| `FILE --ssa ADDRESS` | Show live-use-filtered scalar phi candidates. |
+| `FILE --stack ADDRESS` | Show verified stack-relative memory accesses. |
+| `FILE --mem-ir ADDRESS` | Track known stack values and verified NEON initializers. |
+| `FILE --rust-fragments ADDRESS` | Emit verified partial stack-array Rust constants. |
+| `FILE --array-ir ADDRESS` | Report indexed and post-index scalar memory operations. |
+| `FILE --symbolic-arrays ADDRESS` | Show symbolic base/index expressions and SSA provenance. |
+| `FILE --provenance ADDRESS` | Show must-proven pointer origins and uncertainty sources. |
+| `FILE --bounds ADDRESS` | Check scalar index ranges and active stack-frame containment. |
+| `FILE --loop-bounds ADDRESS` | Recover strictly guarded loop index ranges. |
+| `FILE --path-bounds ADDRESS` | Trace scalar stack accesses across AArch64 paths. |
+| `FILE --stack-map ADDRESS` | Map stack bytes to reader and writer instructions. |
+| `FILE --bench-analysis ADDRESS` | Time in-process data-flow and SSA solves. |
+| `FILE --export DIR` | Create a new, non-overwriting Cargo recovery project. |
 
-An export can contain a library alone. When the analyzer recognizes the program entry point, it can also emit a runnable main. A single-binary dump can therefore be a module. The Test 4 merger emits a standalone main.
+To read generated code immediately, use `epoxite ./program --dump-rust | less`. To compile a recognized standalone stage, run the following in a directory with a fresh output path.
+
+```sh
+epoxite --to-rust ./program -o recovered.rs
+rustc --edition 2021 -O recovered.rs -o recovered
+./recovered < input.bin
+```
 
 ## What multi-binary recovery does
 
@@ -63,6 +99,15 @@ Use the addresses from your own `--inspect` output. On supported instructions, `
 | Create a file / directory in the explorer | n / N |
 | Copy / paste | c / p |
 | Move to trash / open trash | d / t |
+| Search file contents in the explorer / leave search results | ? / Esc |
+| Copy a selected path / restore a selected trash item | C / p in trash |
+| Permanently delete a selected entry | D, then y to confirm |
+| Open an entry / jump from assembly to recovered function | Enter |
+| Previous or next assembly function | h / l or Left / Right |
+| Page through a panel / jump to beginning or end | Page Up / Page Down, Home / End |
+| Insert newline / four spaces in write mode | Enter / Tab |
+| Remove text before or after the cursor in write mode | Backspace / Delete |
+| Quit prompt | s saves and exits, d or q discards, Esc cancels |
 
 ## Benchmarks
 

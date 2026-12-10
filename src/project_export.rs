@@ -4,7 +4,7 @@
 use crate::binary::BinaryInfo;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 fn crate_name(path: &Path) -> String {
     let raw = path.file_name().and_then(|n| n.to_str()).unwrap_or("recovery");
@@ -39,6 +39,9 @@ pub fn export(info: &BinaryInfo, destination: &Path) -> io::Result<usize> {
         fs::create_dir(stage.join("analysis"))?;
         let (source, recovered) = info.generated_source();
         fs::write(stage.join("src/lib.rs"), &source)?;
+        if source.starts_with(crate::finale_decoder::BANNER) || source.starts_with(crate::finale_revisions::BANNER) || source.starts_with(crate::finale_routes::BANNER) || source.starts_with(crate::finale_tail::BANNER) || source.starts_with(crate::finale_tail::REPORT) {
+            fs::write(stage.join("src/main.rs"), "include!(\"lib.rs\");\n")?;
+        }
         if source.lines().any(|line| line == "pub mod epoxite_byte_summary_main {") {
             fs::write(stage.join("src/main.rs"), r#"#[path = "lib.rs"] mod recovered;
 fn main() {

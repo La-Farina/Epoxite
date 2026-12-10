@@ -1,0 +1,54 @@
+// Epoxite recovered the Finale report stage.
+use std::io::{self, Read, Write};
+use std::process::ExitCode;
+
+fn integer(token: &str) -> Option<i64> {
+    let (negative, digits) = match token.as_bytes().first()? {
+        b'-' => (true, &token[1..]),
+        b'+' => (false, &token[1..]),
+        _ => (false, token),
+    };
+    let (radix, digits, prefix) = match digits.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (16, &digits[2..], true),
+        [b'0', b'b' | b'B', ..] => (2, &digits[2..], true),
+        [b'0', b'o' | b'O', ..] => (8, &digits[2..], true),
+        [b'0', ..] => (8, digits, false),
+        _ => (10, digits, false),
+    };
+    let mut prior_digit = prefix;
+    let mut value = 0i64;
+    for c in digits.chars() {
+        if c == '_' && prior_digit { prior_digit = false; continue; }
+        let digit = i64::from(c.to_digit(radix)?);
+        value = value.checked_mul(i64::from(radix))?
+            .checked_add(if negative { -digit } else { digit })?;
+        prior_digit = true;
+    }
+    (prior_digit && !digits.is_empty()).then_some(value)
+}
+
+pub fn main() -> ExitCode {
+    let mut source = String::new();
+    if io::stdin().read_to_string(&mut source).is_err() { return ExitCode::from(2); }
+    let mut fields = source.split_whitespace();
+    let mut bands = [0i64; 3];
+    let (mut served, mut total, mut last_rank) = (0i64, 0i64, 0i64);
+    let mut signature = SEEDu32;
+    while let Some(first) = fields.next() {
+        let mut next = || fields.next().and_then(integer);
+        let (Some(rank), Some(id), Some(distance), Some(band)) =
+            (integer(first), next(), next(), next()) else { return ExitCode::from(2) };
+        let Some(count) = bands.get_mut(band as usize) else { return ExitCode::from(2) };
+        *count = count.wrapping_add(1);
+        served = served.wrapping_add(1);
+        total = total.wrapping_add(distance);
+        last_rank = rank;
+        for field in [rank, id, distance, band] {
+            signature = (signature ^ field as u32).wrapping_mul(PRIME);
+        }
+    }
+    let _ = writeln!(io::stdout().lock(),
+        "served={served} offline={} ranks={last_rank} cost={total} bands={},{},{} signature={signature:08x}",
+        15i64.wrapping_sub(served), bands[0], bands[1], bands[2]);
+    ExitCode::SUCCESS
+}
