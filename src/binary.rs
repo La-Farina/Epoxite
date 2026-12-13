@@ -109,15 +109,14 @@ impl BinaryInfo {
             raw: raw_arch.is_some(), truncated: total > MAX_READ,
             funcs: Vec::new(), data,
         };
-        if let Some(a) = raw_arch {
-            result.format = "Raw machine code".into();
-            result.arch = a.to_string();
-            result.entry = base;
-            result.funcs.push(Function {
-                name: "raw_entry".into(), address: base,
-                offset: 0, size: result.data.len().min(512),
-            });
-        } else if result.data.starts_with(b"\x7fELF") {
+        if crate::machine::encoded(path) {
+            if result.truncated{return Err(io::Error::other("Encoded input exceeds 32 MiB"))}
+            let text=std::str::from_utf8(&result.data).map_err(|_|io::Error::other("Expected byte text"))?;
+            result.data=crate::machine::parse(text,crate::machine::extension(path)=="bits")?;
+            return crate::machine::configure(result,raw_arch)
+        }
+        if raw_arch.is_some(){return crate::machine::configure(result,raw_arch)}
+        if result.data.starts_with(b"\x7fELF") {
             result.parse_elf();
         } else if result.data.starts_with(b"MZ") {
             result.format = "PE (inspection only)".into();
@@ -135,6 +134,7 @@ impl BinaryInfo {
                 result.format = "Mach-O (inspection only)".into();
             }
         }
+        if result.format=="Unknown/raw"&&!result.data.is_empty(){return crate::machine::configure(result,None)}
         Ok(result)
     }
 
@@ -227,6 +227,7 @@ impl BinaryInfo {
     }
 
     pub fn disassembly(&self, func: &Function) -> Vec<String> {
+        if self.raw && crate::machine::encoded(&self.path){return self.hex_for(func)}
         let start = func.address;
         let end = start.saturating_add(func.size.min(2048) as u64);
         let is_arm = self.arch == "aarch64" || self.arch == "arm64";
@@ -276,6 +277,10 @@ impl BinaryInfo {
     }
 
     pub fn generated_source_raw(&self) -> (String, usize) {
+        if let Some(text)=crate::linear::emit(self){return (text,1)}
+        if self.raw && (self.truncated||self.data.len()>4096){
+            return ("// Unsupported large raw input. Long recovery requires a complete AArch64 W0 arithmetic stream ending in RET.\n".into(),0)
+        }
         let mut code = String::new();
         code.push_str("//! Epoxite recovery workspace.\n");
         code.push_str("//! Experimental and partial: NOT the original source or a complete rewrite.\n");
@@ -339,6 +344,11 @@ impl BinaryInfo {
     /// Faithful machine-state CFG reconstruction remains available separately
     /// through --dump-raw, rather than polluting the editable pane.
     pub fn generated_source(&self) -> (String, usize) {
+        if let Some(text)=crate::linear::emit(self){return (text,1)}
+        if self.raw && (self.truncated||self.data.len()>4096){
+            return ("// Unsupported large raw input. Long recovery requires a complete AArch64 W0 arithmetic stream ending in RET.\n".into(),0)
+        }
+        if self.raw && self.arch=="unknown"{return (format!("// {}\n",crate::machine::HINT),0)}
         if !self.raw && !self.truncated {
             if let Some(program) = crate::finale_tail::render(&self.data) { return (program, 1); }
         }

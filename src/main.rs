@@ -25,6 +25,11 @@ mod decompile_aarch64_polish;
 mod editor;
 mod fsops;
 mod term;
+mod desk;
+mod view;
+mod machine;
+mod linear;
+mod chrome;
 
 use binary::BinaryInfo;
 use editor::Editor;
@@ -94,6 +99,7 @@ impl Explorer {
 }
 
 struct Options {
+    inline:Option<Vec<u8>>,
     file: Option<PathBuf>,
     raw_arch: Option<String>,
     base: u64,
@@ -124,10 +130,12 @@ struct Options {
     stack_map_at: Option<u64>,
 }
 fn usage() {
-    println!("Epoxite 1.0a — dependency-free terminal binary inspector / Rust editor\n\n\
+    println!("Machine code: epoxite FILE.raw | --hex '89 f8 01 f0 c3' | --bits '10001001 ...'\n  Optional --raw aarch64|x86_64 and --base 0x1000. Text files use .hex or .bits.\n  Raw architecture guesses use return bytes and can be wrong.");
+    println!("Epoxite 1.0b | inspect, functions, symbols, strings, decompile FILE [-o DIR], open PATH, verify DIR, config, themes, doctor\nCtrl+P commands / ? help / Tab pane / Ctrl+O open / Ctrl+G jump");
+    println!("Epoxite 1.0b — dependency-free terminal binary inspector / Rust editor\n\n\
 Usage: epoxite [FILE] [OPTIONS]\n\n\
   FILE                 ELF executable, raw binary, PE/Mach-O or text file\n\
-  --raw ARCH           Treat FILE as machine code (x86_64, x86, aarch64, ...)\n\
+  --raw ARCH           Treat FILE as machine code (x86_64, aarch64, x86 inspection)\n\
   --base ADDRESS       Raw binary load address (hex 0x... or decimal)\n\
   -o, --output DIR     Recovery Cargo project directory\n\
   --inspect            Print detected format, architecture and function count\n\
@@ -158,7 +166,7 @@ Usage: epoxite [FILE] [OPTIONS]\n\n\
   --export DIR         Create a new, non-overwriting Cargo recovery project\n\
   -h, --help           Show this help\n\n\
 Normal keys: w write, s save, q quit, 1/2/3 focus, !/@/# fullscreen,\n\
-  h/j/k/l move, / search, ? search file contents, t trash, c copy,\n\
+  h/j/k/l move, / search, ? help or search contents in Files, t trash, c copy,\n\
   p paste, C copy path, U undo, R redo. Explorer: n/N create, d/D delete.\n\
   Esc exits Write mode, Enter adds a newline in Write mode.\n\n\
 This is an experimental partial decompiler, NOT a universal source recoverer.\n");
@@ -168,10 +176,11 @@ fn parse_address(s: &str) -> Result<u64, String> {
     else { s.parse::<u64>().map_err(|e| e.to_string()) }
 }
 fn options() -> Result<Option<Options>, String> {
-    let mut args = env::args().skip(1);
-    let mut opt = Options { file: None, raw_arch: None, base: 0, output: None, inspect: false, dump_rust: false, dump_raw: false, calls: false, export: None, audit: false, graph: false, print_strings: false, entry_main: false, cfg_at: None, cfg_dot_at: None, dataflow_at: None, ssa_at: None, bench_at: None, stack_at: None, memory_ir_at: None, rust_fragments_at: None, array_ir_at: None, symbolic_arrays_at: None, provenance_at: None, bounds_at: None, loop_bounds_at: None, path_bounds_at: None, stack_map_at: None };
+    let mut args = desk::args()?.into_iter();
+    let mut opt = Options { inline:None, file: None, raw_arch: None, base: 0, output: None, inspect: false, dump_rust: false, dump_raw: false, calls: false, export: None, audit: false, graph: false, print_strings: false, entry_main: false, cfg_at: None, cfg_dot_at: None, dataflow_at: None, ssa_at: None, bench_at: None, stack_at: None, memory_ir_at: None, rust_fragments_at: None, array_ir_at: None, symbolic_arrays_at: None, provenance_at: None, bounds_at: None, loop_bounds_at: None, path_bounds_at: None, stack_map_at: None };
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--desk-done" => return Ok(None),
             "-h" | "--help" => { usage(); return Ok(None); }
             "--inspect" => opt.inspect = true,
             "--dump-rust" => opt.dump_rust = true,
@@ -197,6 +206,13 @@ fn options() -> Result<Option<Options>, String> {
             "--path-bounds" => opt.path_bounds_at = Some(parse_address(&args.next().ok_or("--path-bounds requires an address")?)?),
             "--stack-map" => opt.stack_map_at = Some(parse_address(&args.next().ok_or("--stack-map requires an address")?)?),
             "--export" => opt.export = Some(PathBuf::from(args.next().ok_or("--export requires a directory")?)),
+            "--hex"|"--bits"=>{
+                if opt.file.is_some(){return Err("Specify just one input".into())}
+                let text=args.next().ok_or("Missing quoted bytes")?;
+                let data=machine::parse(&text,arg=="--bits").map_err(|e|e.to_string())?;
+                opt.file=Some(machine::virtual_path(&data).map_err(|e|e.to_string())?);
+                opt.inline=Some(data)
+            },
             "--raw" => opt.raw_arch = Some(args.next().ok_or("--raw requires an architecture")?),
             "--base" => opt.base = parse_address(&args.next().ok_or("--base requires address")?)?,
             "-o" | "--output" => opt.output = Some(PathBuf::from(args.next().ok_or("--output requires a path")?)),
@@ -232,6 +248,9 @@ fn cargo_manifest(dir: &Path) -> String {
 }
 
 struct App {
+    pending:Option<machine::Pending>,inline_bytes:bool,
+    bits:bool, byte_start:usize, repaint:bool,
+    ui: desk::Desk,
     focus: Pane,
     full: Option<Pane>,
     mode: Mode,
@@ -260,8 +279,10 @@ impl App {
         let workspace = opt.output.clone().unwrap_or_else(|| cwd.join("epoxite-untitled"));
         let rust_path = workspace.join("src/lib.rs");
         let mut app = Self {
+            pending:None,inline_bytes:false,bits:false,byte_start:0,repaint:false,
+            ui: desk::Desk::new(input.is_none()),
             focus: Pane::Rust, full: None, mode: Mode::Normal,
-            prompt: String::new(), status: "Welcome to Epoxite. 1/2/3 focus; w write; q quit.".into(),
+            prompt: String::new(), status: "Ctrl+O opens a file. Press 1, 2 or 3 to focus a pane.".into(),
             running: true, bin: None, func_index: 0,
             asm: Editor::from_text("No binary loaded. Select a binary in Files (3) and press Enter.", false),
             rust: Editor::from_text("// Epoxite Rust workspace\n", false),
@@ -269,47 +290,76 @@ impl App {
             explorer: Explorer::new(start), clipboard: Clipboard::Empty, deletion: None,
         };
         if let Some(path) = input {
-            if path.is_file() {
+            if let Some(data)=opt.inline.as_deref(){app.load_input(&path,opt.raw_arch.as_deref(),opt.base,opt.output.as_deref(),false,Some(data))?;}
+            else if path.is_file() {
                 if opt.raw_arch.is_some() || is_probably_binary(&path)? {
                     app.load_binary(&path, opt.raw_arch.as_deref(), opt.base, opt.output.as_deref())?;
                 } else { app.open_source(&path, None)?; }
-            } else if !path.is_dir() { return Err(io::Error::new(io::ErrorKind::NotFound, format!("not found: {}", path.display()))); }
+            } else if path.is_dir() { app.open_project(&path)?; } else if !path.is_dir() { return Err(io::Error::new(io::ErrorKind::NotFound, format!("not found: {}", path.display()))); }
         }
         Ok(app)
     }
 
     fn load_binary(&mut self, path: &Path, raw: Option<&str>, base: u64, out: Option<&Path>) -> io::Result<()> {
+        self.load_view(path,raw,base,out,false)
+    }
+    fn load_view(&mut self,path:&Path,raw:Option<&str>,base:u64,out:Option<&Path>,resume:bool)->io::Result<()>{
+        self.load_input(path,raw,base,out,resume,None)
+    }
+    fn load_input(&mut self,path:&Path,raw:Option<&str>,base:u64,out:Option<&Path>,resume:bool,inline:Option<&[u8]>)->io::Result<()>{
         if self.rust.dirty {
             return Err(io::Error::other("save your Rust edits before opening another binary"));
         }
         if self.asm.dirty {
             return Err(io::Error::other("save your assembly notes before changing binaries"));
         }
-        let b = BinaryInfo::open(path, raw, base)?;
-        let (source, recovered) = b.generated_source();
-        let ws = output_dir(path, out);
-        let rust_path = ws.join("src/lib.rs");
-        let (text, dirty) = if rust_path.is_file() { (fs::read_to_string(&rust_path)?, false) }
-            else { (source, true) };
+        self.repaint=true;
+        view::loading(path,"Reading executable",std::time::Instant::now())?;
+        let b=machine::input(path,raw,base,inline)?;
+        if b.raw && b.arch=="unknown"{
+            self.pending=Some(machine::Pending{bin:b,output:out.map(Path::to_path_buf),inline:inline.is_some()});
+            self.ui.menu("Choose raw CPU","aarch64\nx86_64\nx86");
+            return Ok(())
+        }
+        self.finish_input(b,out,resume,inline.is_some())
+    }
+    fn finish_input(&mut self,b:BinaryInfo,out:Option<&Path>,resume:bool,inline:bool)->io::Result<()>{
+        self.repaint=true;
+        let input_path=b.path.clone();
+        let path=input_path.as_path();
+        let base_dir=output_dir(path,out);
+        let (source,recovered)=self.analysis(&b,&base_dir,resume)?;
+        let ws=if resume{base_dir}else{view::workspace(base_dir,&source)?};
+        let rust_path=ws.join("src/lib.rs");
+        let dirty=!rust_path.is_file();
+        let text=if resume && !dirty{fs::read_to_string(&rust_path)?}else{source.clone()};
+        self.inline_bytes=inline;
+        self.bits=true;
+        self.full=None;
+        self.ui.original=source;
         self.bin = Some(b);
         self.func_index = 0;
         self.workspace = ws;
         self.rust_path = rust_path;
         self.generated_file = true;
         self.rust = Editor::from_text(&text, dirty);
+        self.restore_session();
+        self.align_start(resume);
+        let _=self.explorer.cd(path.parent().unwrap_or(Path::new(".")).to_path_buf());
         self.reload_asm()?;
         self.focus = Pane::Rust;
-        self.status = format!("Loaded {}. Recovered {} readable functions.", path.display(), recovered);
+        self.status = format!("Rust functions recovered  {}{}",recovered,if self.bin.as_ref().is_some_and(|b|b.truncated){" • truncated input"}else{""});
         Ok(())
     }
     fn reload_asm(&mut self) -> io::Result<()> {
         let Some(bin) = self.bin.as_ref() else { return Ok(()); };
         let selected = bin.funcs.get(self.func_index);
+        if self.bits {let offset=selected.map_or(0,|f|f.offset);self.bytes_at(offset);return Ok(())}
         let asm_path = selected.map(|f| self.workspace.join("assembly").join(format!("{:x}.asm", f.address)));
         let contents = if let Some(p) = asm_path.filter(|p| p.exists()) {
             fs::read_to_string(p)?
         } else if let Some(f) = selected {
-            bin.disassembly(f).join("\n")
+            if self.inline_bytes {bin.hex_for(f)}else{bin.disassembly(f)}.join("\n")
         } else {
             let generic = binary::Function { name: "file start".into(), address: 0, offset: 0, size: bin.data.len().min(1024) };
             bin.hex_for(&generic).join("\n")
@@ -328,9 +378,8 @@ impl App {
         match self.reload_asm() {
             Ok(()) => {
                 if let Some(f) = self.bin.as_ref().and_then(|b| b.funcs.get(self.func_index)) {
-                    let marker = format!("// Original symbol: {} at 0x{:x}", f.name, f.address);
-                    if self.rust.text().contains(&marker) { self.rust.find(&marker); }
-                    self.status = format!("Function {} (0x{:x}); Enter to locate corresponding Rust.", f.name, f.address);
+                    self.status = format!("{} @ 0x{:x}", f.name, f.address);
+                    self.locate();
                 }
             }
             Err(e) => self.status = format!("Assembly error: {e}"),
@@ -341,12 +390,21 @@ impl App {
             return Err(io::Error::other("save current Rust edits before opening another file (s)"));
         }
         let size = fs::metadata(path)?.len();
-        if size > 2 * 1024 * 1024 { return Err(io::Error::other("editor limit is 2 MiB per text file")); }
+        if size > 8 * 1024 * 1024 { return Err(io::Error::other("editor limit is 8 MiB per text file")); }
         let content = fs::read_to_string(path)?;
+        self.remember_tab();
+        self.ui.tabs.retain(|p|p!=path);
+        self.ui.fold=None;
+        self.ui.back.clear(); self.ui.forward.clear();
+        self.ui.positions.insert(self.rust_path.clone(),(self.rust.row,self.rust.col,std::mem::take(&mut self.ui.marks)));
         self.rust = Editor::from_text(&content, false);
-        self.rust.row = line.unwrap_or(0).min(self.rust.lines.len().saturating_sub(1));
+        let (r,c,marks)=self.ui.positions.remove(path).unwrap_or_default();
+        self.ui.marks=marks;
+        self.rust.row = line.unwrap_or(r).min(self.rust.lines.len()-1);
+        self.rust.col=if line.is_some(){0}else{c.min(self.rust.line().chars().count())};
         self.rust_path = path.to_path_buf();
-        self.generated_file = false;
+        self.generated_file = self.bin.is_some() && self.rust_path==self.workspace.join("src/lib.rs");
+        self.recent(path);
         self.focus = Pane::Rust;
         self.status = format!("Editing {}", path.display());
         Ok(())
@@ -368,7 +426,7 @@ impl App {
             Ok(())
         })();
         match attempt {
-            Ok(()) => { if write { self.mode = Mode::Write; } }
+            Ok(()) => { if write && self.focus==Pane::Rust { self.mode = Mode::Write; } }
             Err(e) => self.status = format!("Open failed: {e}"),
         }
     }
@@ -381,6 +439,10 @@ impl App {
             if self.generated_file {
                 let manifest = self.workspace.join("Cargo.toml");
                 if !manifest.exists() { fs::write(manifest, cargo_manifest(&self.workspace))?; }
+                if self.ui.original.starts_with(linear::MARKER) {
+                    let runner=self.workspace.join("src/main.rs");
+                    if !runner.exists(){fs::File::create_new(runner)?.write_all(b"include!(\"lib.rs\");\n")?}
+                }
             }
         }
         if self.asm.dirty {
@@ -392,6 +454,7 @@ impl App {
             self.asm.dirty = false;
             self.asm.break_group();
         }
+        self.session()?;
         self.status = format!("Saved {}", self.rust_path.display());
         let _ = self.explorer.refresh();
         Ok(())
@@ -423,17 +486,19 @@ impl App {
             Pane::Assembly => match key {
                 Key::Ch('h') | Key::Left => self.switch_function(-1),
                 Key::Ch('l') | Key::Right => self.switch_function(1),
+                Key::Ch('j') | Key::Down if self.bits => self.step_bytes(1),
+                Key::Ch('k') | Key::Up if self.bits => self.step_bytes(-1),
+                Key::PageDown if self.bits => self.step_bytes(15),
+                Key::PageUp if self.bits => self.step_bytes(-15),
+                Key::Home if self.bits => self.bytes_at(0),
+                Key::End if self.bits => self.bytes_at(usize::MAX),
                 Key::Ch('j') | Key::Down => self.asm.move_down(),
                 Key::Ch('k') | Key::Up => self.asm.move_up(),
                 Key::PageDown => self.asm.page(1, 15),
                 Key::PageUp => self.asm.page(-1, 15),
                 Key::Home => self.asm.home(), Key::End => self.asm.end(),
                 Key::Enter => {
-                    if let Some(f) = self.bin.as_ref().and_then(|b| b.funcs.get(self.func_index)) {
-                        let marker = format!("// Original symbol: {} at 0x{:x}", f.name, f.address);
-                        if self.rust.find(&marker) { self.focus = Pane::Rust; }
-                        else { self.status = "No verified Rust recovery for that function.".into(); }
-                    }
+                    if self.locate(){self.focus=Pane::Rust;}
                 }
                 _ => {}
             },
@@ -600,10 +665,18 @@ impl App {
                     self.mode = Mode::Normal;
                     self.status = "Normal mode".into(); return;
                 }
+                let spaces=" ".repeat(self.ui.tab);
+                let auto=self.ui.indent;
                 if let Some(e) = self.selected_editor_mut() {
                     match key {
-                        Key::Ch('\t') => e.insert_str("    "),
+                        Key::Ch('\t') => e.insert_str(&spaces),
                         Key::Ch(c) => e.insert(c),
+                        Key::Enter if auto => {
+                            let prefix:String=e.line().chars().take(e.col).collect();
+                            let mut indent:String=prefix.chars().take_while(|c|c.is_whitespace()).collect();
+                            if prefix.trim_end().ends_with('{'){indent.push_str(&spaces)}
+                            e.newline(); e.insert_str(&indent);
+                        }
                         Key::Enter => e.newline(),
                         Key::Backspace => e.backspace(),
                         Key::Delete => e.delete(),
@@ -696,52 +769,52 @@ impl App {
     fn draw(&mut self, renderer: &mut Renderer) -> io::Result<()> {
         let (width, height) = term::dimensions();
         let mut screen = Screen::new(width, height);
-        screen.fill(Rect { x: 0, y: 0, w: width, h: 1 }, None);
-        screen.put(1, 0, "EPOXITE", 121, None, 7);
-        let format = self.bin.as_ref().map(|b| format!("{} / {}", b.format, b.arch)).unwrap_or_else(|| "No binary".into());
-        screen.put(12, 0, &format, 109, None, width.saturating_sub(13));
-        let top = 1;
-        let pane_h = height.saturating_sub(4);
-        if width < 82 || self.full.is_some() {
-            let pane = self.full.unwrap_or(self.focus);
-            let rect = Rect { x: 0, y: top, w: width, h: pane_h };
-            self.draw_pane(&mut screen, pane, rect);
-        } else {
-            let left = (width * 30 / 100).max(24);
-            let right = (width * 20 / 100).max(19);
-            let mid = width.saturating_sub(left + right);
-            self.draw_pane(&mut screen, Pane::Assembly, Rect { x: 0, y: top, w: left, h: pane_h });
-            self.draw_pane(&mut screen, Pane::Rust, Rect { x: left, y: top, w: mid, h: pane_h });
-            self.draw_pane(&mut screen, Pane::Files, Rect { x: left + mid, y: top, w: right, h: pane_h });
-        }
-        let mode = match self.mode {
-            Mode::Normal => "NORMAL", Mode::Write => "WRITE", Mode::Prompt(_) => "PROMPT",
-            Mode::ConfirmQuit | Mode::ConfirmDelete => "CONFIRM",
-        };
-        let dirty = if self.rust.dirty || self.asm.dirty { " *unsaved*" } else { "" };
-        screen.fill(Rect { x: 0, y: height - 3, w: width, h: 3 }, None);
-        screen.put(1, height - 3, &format!("{} | {}{} | {}", mode, self.focus.name(), dirty, self.status), 253, None, width.saturating_sub(2));
-        let help = "1/2/3 focus  !/@/# full  w edit  Esc normal  s save  q quit  / search  t trash";
-        screen.put(1, height - 2, help, 110, None, width.saturating_sub(2));
-        match self.mode {
-            Mode::Prompt(p) => {
-                let label = match p {
-                    Prompt::CodeSearch => "Search code / ", Prompt::FileSearch => "Find filename / ",
-                    Prompt::ContentSearch => "Search code in files ? ",
-                    Prompt::NewFile => "New file: ", Prompt::NewFolder => "New folder: ",
-                };
-                screen.put(1, height - 1, &format!("{}{}█", label, self.prompt), 121, None, width.saturating_sub(2));
+        if self.ui.title.is_empty(){
+            self.banner(&mut screen);
+            let top = 1;
+            let pane_h = height.saturating_sub(4);
+            if (52..82).contains(&width)&&self.bin.is_some()&&self.full.is_none()&&self.focus!=Pane::Files{
+                self.draw_pane(&mut screen,Pane::Assembly,Rect{x:0,y:top,w:25,h:pane_h});
+                self.draw_pane(&mut screen,Pane::Rust,Rect{x:25,y:top,w:width-25,h:pane_h});
+            } else if width < 82 || self.full.is_some() {
+                let pane = self.full.unwrap_or(self.focus);
+                let rect = Rect { x: 0, y: top, w: width, h: pane_h };
+                self.draw_pane(&mut screen, pane, rect);
+            } else {
+                let left = (width * self.ui.left / 100).max(24);
+                let right = (width * self.ui.right / 100).max(19);
+                let mid = width.saturating_sub(left + right);
+                let gap=usize::from(width>=90&&left>=25);
+                self.draw_pane(&mut screen, Pane::Assembly, Rect { x: 0, y: top, w: left-gap, h: pane_h });
+                self.draw_pane(&mut screen, Pane::Rust, Rect { x: left, y: top, w: mid, h: pane_h });
+                self.draw_pane(&mut screen, Pane::Files, Rect { x: left + mid+gap, y: top, w: right-gap, h: pane_h });
             }
-            Mode::ConfirmQuit => screen.put(1, height - 1,
-                "Quit Epoxite? [s] Save & Quit  [d/q] Quit Without Saving  [Esc] Cancel", 221, None, width.saturating_sub(2)),
-            Mode::ConfirmDelete => {
-                let file = self.deletion.as_ref().map(|e| e.path.display().to_string()).unwrap_or_default();
-                screen.put(1, height - 1, &format!("PERMANENT DELETE {} ? [y] Yes [n/Esc] No", file), 203, None, width.saturating_sub(2));
+            let mode = match self.mode {
+                Mode::Normal => "NORMAL", Mode::Write => "WRITE", Mode::Prompt(_) => "PROMPT",
+                Mode::ConfirmQuit | Mode::ConfirmDelete => "CONFIRM",
+            };
+            self.footer(&mut screen,mode);
+            match self.mode {
+                Mode::Prompt(p) => {
+                    let label = match p {
+                        Prompt::CodeSearch => "Search code / ", Prompt::FileSearch => "Find filename / ",
+                        Prompt::ContentSearch => "Search code in files ? ",
+                        Prompt::NewFile => "New file: ", Prompt::NewFolder => "New folder: ",
+                    };
+                    screen.put(1, height - 1, &format!("{}{}█", label, self.prompt), 121, None, width.saturating_sub(2));
+                }
+                Mode::ConfirmQuit => screen.put(1, height - 1,
+                    "Quit Epoxite? [s] Save & Quit  [d/q] Quit Without Saving  [Esc] Cancel", 221, None, width.saturating_sub(2)),
+                Mode::ConfirmDelete => {
+                    let file = self.deletion.as_ref().map(|e| e.path.display().to_string()).unwrap_or_default();
+                    screen.put(1, height - 1, &format!("PERMANENT DELETE {} ? [y] Yes [n/Esc] No", file), 203, None, width.saturating_sub(2));
+                }
+                Mode::Write | Mode::Normal => {}
             }
-            Mode::Write => screen.put(1, height - 1, "WRITE: type freely | Enter newline | Esc normal | then s to save", 121, None, width.saturating_sub(2)),
-            Mode::Normal => screen.put(1, height - 1,
-                "h/j/k/l navigate | c copy | p paste | U undo | R redo | Files: n N d D ?", 151, None, width.saturating_sub(2)),
+        }else{
+            self.overlay(&mut screen,width,height);
         }
+        screen.theme(&self.ui.theme,self.ui.accent);
         renderer.draw(screen)
     }
     fn draw_pane(&mut self, screen: &mut Screen, pane: Pane, rect: Rect) {
@@ -749,29 +822,29 @@ impl App {
         match pane {
             Pane::Assembly => {
                 let current = self.bin.as_ref().and_then(|b| b.funcs.get(self.func_index));
-                let heading = if let Some(b) = self.bin.as_ref() {
-                    format!("ASM {} / {}", self.func_index + 1, b.funcs.len().max(1))
-                } else { "ASSEMBLY".into() };
+                let heading = if self.bits {"1  BINARY".to_string()} else if let Some(b) = self.bin.as_ref() {
+                    format!("1  ASM  {} / {}", self.func_index + 1, b.funcs.len().max(1))
+                } else { "1  ASSEMBLY".into() };
                 screen.frame(rect, &heading, focused);
                 if let Some(f) = current {
-                    let caption = format!("{} @ 0x{:x}  h/l: function", f.name, f.address);
+                    let caption = if self.bits {format!("{}  ·  0x{:x}",f.name,f.address)}else{format!("{}  ·  0x{:x}",f.name,f.address)};
                     screen.put(rect.x + 2, rect.y + 1, &caption, 180, None, rect.w.saturating_sub(4));
                 }
                 let area = Rect { x: rect.x + 1, y: rect.y + 2, w: rect.w.saturating_sub(2), h: rect.h.saturating_sub(3) };
-                draw_editor(screen, &mut self.asm, area, focused, self.mode == Mode::Write, false);
+                draw_editor(screen, &mut self.asm, area, focused, self.mode == Mode::Write, false, self.bits,None);
             }
             Pane::Rust => {
                 let heading = self.rust_path.file_name().and_then(|v| v.to_str()).unwrap_or("lib.rs");
-                screen.frame(rect, &format!("RUST {}{}", heading, if self.rust.dirty {" *"} else {""}), focused);
+                screen.frame(rect, &format!("2  RUST   {}{}", heading, if self.rust.dirty {" *"} else {""}), focused);
                 let area = Rect { x: rect.x + 1, y: rect.y + 1, w: rect.w.saturating_sub(2), h: rect.h.saturating_sub(2) };
-                draw_editor(screen, &mut self.rust, area, focused, self.mode == Mode::Write, true);
+                draw_editor(screen, &mut self.rust, area, focused, self.mode == Mode::Write, true,self.ui.numbers,self.ui.fold);
             }
             Pane::Files => {
-                let name = match self.explorer.view { ExplorerView::Directory => "FILE EXPLORER", ExplorerView::Trash => "TRASH", ExplorerView::Contents => "CODE RESULTS" };
+                let name = match self.explorer.view { ExplorerView::Directory => "3  FILES", ExplorerView::Trash => "3  TRASH", ExplorerView::Contents => "3  RESULTS" };
                 screen.frame(rect, name, focused);
                 let bg = None;
                 let label = if self.explorer.view == ExplorerView::Trash { "[Epoxite trash]".into() }
-                    else { self.explorer.dir.display().to_string() };
+                    else { chrome::tail(&self.explorer.dir.display().to_string(),rect.w.saturating_sub(4)) };
                 screen.put(rect.x + 2, rect.y + 1, &label, 109, bg, rect.w.saturating_sub(4));
                 let usable = rect.h.saturating_sub(3);
                 if self.explorer.selected < self.explorer.scroll { self.explorer.scroll = self.explorer.selected; }
@@ -782,48 +855,56 @@ impl App {
                     let idx = self.explorer.scroll + i;
                     let Some(entry) = self.explorer.items.get(idx) else { break; };
                     let highlight = focused && self.explorer.selected == idx;
-                    let row_bg = if highlight { Some(24) } else { bg };
-                    let content = Rect { x: rect.x + 1, y: rect.y + 2 + i, w: rect.w.saturating_sub(2), h: 1 };
-                    if highlight { screen.fill(content, row_bg); }
-                    let icon = if entry.is_dir { "+" } else if entry.line.is_some() { ":" } else { "-" };
-                    let fg = if highlight { 159 } else if entry.is_dir { 111 } else { 251 };
-                    screen.put(rect.x + 2, rect.y + 2 + i, &format!("{} {}", icon, entry.name), fg, row_bg, rect.w.saturating_sub(4));
+                    let icon=if highlight{"›"}else if entry.is_dir{"▸"}else{" "};
+                    let fg=if highlight{231}else if entry.is_dir{111}else{250};
+                    let suffix=if entry.is_dir{"/"}else{""};
+                    screen.put(rect.x+1,rect.y+2+i,&format!("{icon} {}{suffix}",entry.name),fg,None,rect.w.saturating_sub(2));
                 }
             }
         }
     }
 }
 
-fn draw_editor(screen: &mut Screen, e: &mut Editor, rect: Rect, focused: bool, write: bool, rust: bool) {
+fn draw_editor(screen: &mut Screen, e: &mut Editor, rect: Rect, focused: bool, write: bool, rust: bool,numbers:bool,fold:Option<(usize,usize)>) {
     if rect.w < 3 || rect.h == 0 { return; }
-    let gutter = if rust && rect.w > 14 { 5 } else { 0 };
-    let text_w = rect.w.saturating_sub(gutter + 1);
+    let gutter=chrome::gutter(e.lines.len(),rect.w,rust && numbers);
+    let text_w = rect.w.saturating_sub(gutter + usize::from(rust||!numbers));
     e.ensure_visible(rect.h, text_w);
     let bg = None;
     for i in 0..rect.h {
-        let index = e.scroll + i;
+        let mut index = e.scroll + i;
+        if let Some((a,b))=fold {if e.scroll<=a && index>a{index+=b-a}}
         let Some(line) = e.lines.get(index) else { continue; };
         if gutter > 0 {
-            screen.put(rect.x, rect.y + i, &format!("{:>4} ", index + 1), 242, bg, gutter);
+            let n=gutter-2;
+            screen.put(rect.x,rect.y+i,&format!("{:>n$}",index+1),if index==e.row{231}else{247},bg,n);
+            screen.put(rect.x+n,rect.y+i,if index==e.row{"┃"}else{"│"},231,None,1);
         }
-        let visible = line.chars().skip(e.scroll_x).take(text_w).collect::<String>();
+        let mut visible = line.chars().skip(e.scroll_x).take(text_w).collect::<String>();
+        if let Some((a,b))=fold {if index==a{visible=format!("… {} lines  {}",b-a,visible).chars().take(text_w).collect()}}
         let fg = if line.trim_start().starts_with("//") { 108 }
             else if rust && (line.contains("pub fn ") || line.trim_start().starts_with("fn ")) { 121 }
             else if rust && (line.contains("if ") || line.contains("else") || line.contains("return ")) { 180 }
             else if rust { 253 } else if line.contains("ret") { 181 } else { 250 };
-        screen.put(rect.x + gutter, rect.y + i, &visible, fg, bg, text_w);
+        if !rust && numbers && e.scroll_x==0 && line.is_ascii() && line.len()==22{
+            for (start,end,color) in [(0,10,247),(10,18,253),(18,22,180)]{
+                if text_w>start{screen.put(rect.x+start,rect.y+i,&line[start..end],if index==e.row{231}else{color},None,(text_w-start).min(end-start))}
+            }
+        }else{desk::paint(screen,rect.x+gutter,rect.y+i,&visible,fg,rust);}
     }
     if focused && e.row >= e.scroll && e.row < e.scroll + rect.h {
         let x = e.col.saturating_sub(e.scroll_x);
         if x < text_w {
-            screen.highlight(rect.x + gutter + x, rect.y + e.row - e.scroll,
-                if write { 235 } else { 232 }, if write { 156 } else { 110 });
+            let skip=fold.filter(|(a,b)|e.scroll<=*a&&e.row>*b).map_or(0,|(a,b)|b-a);
+            screen.highlight(rect.x + gutter + x, rect.y + e.row - e.scroll-skip,
+                232, if write { 221 } else { 231 });
         }
     }
 }
 
 fn is_probably_binary(path: &Path) -> io::Result<bool> {
     use std::io::Read;
+    if matches!(machine::extension(path).as_str(),"raw"|"hex"|"bits"|"bin"|"code"){return Ok(true)}
     let mut f = fs::File::open(path)?;
     let mut buf = [0u8; 1024];
     let n = f.read(&mut buf)?;
@@ -862,7 +943,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err("--export cannot be combined with other output options".into());
         }
         let path = opt.file.as_deref().ok_or("--export requires a binary")?;
-        let bin = BinaryInfo::open(path, opt.raw_arch.as_deref(), opt.base)?;
+        let bin=machine::input(path,opt.raw_arch.as_deref(),opt.base,opt.inline.as_deref())?;
+        if bin.raw && bin.arch=="unknown" && (opt.export.is_some()||opt.dump_rust||opt.dump_raw){return Err(machine::HINT.into())}
+        if bin.format=="Raw (guessed)"&&!opt.inspect{eprintln!("Epoxite guessed {} from return bytes. Override with --raw ARCH.",bin.arch)}
         let count = project_export::export(&bin, directory)?;
         println!("Exported {count} readable functions into {}", directory.display());
         println!("See analysis/functions.tsv for unsupported functions and signature uncertainty.");
@@ -870,7 +953,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if opt.inspect || opt.dump_rust || opt.dump_raw || opt.calls || opt.audit || opt.graph || opt.print_strings || opt.entry_main || opt.cfg_at.is_some() || opt.cfg_dot_at.is_some() || (opt.dataflow_at.is_some() || opt.ssa_at.is_some() || opt.bench_at.is_some() || (opt.stack_at.is_some() || opt.memory_ir_at.is_some() || (opt.rust_fragments_at.is_some() || (opt.array_ir_at.is_some() || (opt.symbolic_arrays_at.is_some() || (opt.provenance_at.is_some() || (opt.bounds_at.is_some() || opt.loop_bounds_at.is_some() || opt.path_bounds_at.is_some() || opt.stack_map_at.is_some()))))))) {
         let path = opt.file.as_deref().ok_or("missing file")?;
-        let bin = BinaryInfo::open(path, opt.raw_arch.as_deref(), opt.base)?;
+        let bin=machine::input(path,opt.raw_arch.as_deref(),opt.base,opt.inline.as_deref())?;
+        if bin.raw && bin.arch=="unknown" && (opt.export.is_some()||opt.dump_rust||opt.dump_raw){return Err(machine::HINT.into())}
+        if bin.format=="Raw (guessed)"&&!opt.inspect{eprintln!("Epoxite guessed {} from return bytes. Override with --raw ARCH.",bin.arch)}
         let mut clean_dump = None;
         let mut raw_dump = None;
         if opt.inspect {
@@ -879,10 +964,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (source, raw_count) = bin.generated_source_raw();
             if opt.dump_raw { raw_dump = Some(source); } else { drop(source); }
             println!("file: {}\nformat: {}\narchitecture: {}\nentry: 0x{:x}\nfunctions / ranges: {}\nreadable recovered: {}\nraw recovered: {}\nread truncated: {}",
-                path.display(), bin.format, bin.arch, bin.entry, bin.funcs.len(), clean_count, raw_count, bin.truncated);
+                if opt.inline.is_some(){"<inline bytes>".to_owned()}else{path.display().to_string()}, bin.format, bin.arch, bin.entry, bin.funcs.len(), clean_count, raw_count, bin.truncated);
             for f in bin.funcs.iter().take(20) { println!("  0x{:x} {:>5} {}", f.address, f.size, f.name); }
         }
-        if opt.dump_rust { print!("{}", clean_dump.unwrap_or_else(|| bin.generated_source().0)); }
+        if opt.dump_rust {
+            let code=clean_dump.unwrap_or_else(|| bin.generated_source().0);
+            if bin.raw && code.lines().all(|l|l.trim().is_empty()||l.trim().starts_with("//")){
+                return Err(format!("Rust recovery failed: {}",code.trim()).into())
+            }
+            print!("{code}");
+        }
         if opt.dump_raw { print!("{}", raw_dump.unwrap_or_else(|| bin.generated_source_raw().0)); }
         if opt.calls { print!("{}", decompile_aarch64_calls::report(&bin)); }
         if opt.audit { print!("{}", program_analysis::report(&bin)); }
@@ -936,13 +1027,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    let mut app = App::new(&opt)?;
     let _terminal = Terminal::enter()?;
+    let mut app = App::new(&opt)?;
+    if app.ui.mouse { print!("\x1b[?1002h\x1b[?1006h"); }
     let mut render = Renderer::new();
     while app.running {
+        if app.repaint{render=Renderer::new();app.repaint=false;}
         app.draw(&mut render)?;
-        app.handle(term::key()?);
+        app.event(term::key()?);
     }
+    if !app.rust.dirty && !app.asm.dirty { app.session()?; }
     Ok(())
 }
 

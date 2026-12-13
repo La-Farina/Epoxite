@@ -38,6 +38,10 @@ pub fn export(info: &BinaryInfo, destination: &Path) -> io::Result<usize> {
         fs::create_dir(stage.join("src"))?;
         fs::create_dir(stage.join("analysis"))?;
         let (source, recovered) = info.generated_source();
+        if info.raw && recovered==0{return Err(io::Error::other("No supported raw function recovered"))}
+        if source.starts_with(crate::linear::MARKER){
+            fs::write(stage.join("src/main.rs"),"include!(\"lib.rs\");\n")?;
+        }
         fs::write(stage.join("src/lib.rs"), &source)?;
         if source.starts_with(crate::finale_decoder::BANNER) || source.starts_with(crate::finale_revisions::BANNER) || source.starts_with(crate::finale_routes::BANNER) || source.starts_with(crate::finale_tail::BANNER) || source.starts_with(crate::finale_tail::REPORT) {
             fs::write(stage.join("src/main.rs"), "include!(\"lib.rs\");\n")?;
@@ -74,7 +78,7 @@ fn main() {
         fs::write(stage.join("analysis/audit.txt"), crate::program_analysis::report(info))?;
         fs::write(stage.join("analysis/calls.dot"), crate::program_analysis::graph_dot(info))?;
         fs::write(stage.join("analysis/strings.tsv"), crate::program_analysis::strings_report(info))?;
-        let readme = format!("# Epoxite recovery workspace\n\nInput: `{}`\nFormat: {}\nArchitecture: {}\nDiscovered function ranges: {}\nReadable functions: {}\n\n**Partial recovery.** `src/lib.rs` only includes supported functions. For unsupported ranges, see `analysis/functions.tsv`. External calls and unresolved targets are in `analysis/calls.txt`. Some recovered functions may require `unsafe` and valid pointers. Original source-level argument, return, aliasing and ownership types are **not guaranteed**. In particular, a nonzero return register does not prove that the original C function returned a value.\n\nThis project includes a runnable `src/main.rs` only if a verified, bounded AArch64 main-pattern was recognized. Otherwise it remains a Rust library of recovered functions. Any runnable reconstruction has validated output only for the tested fixture, not arbitrary inputs or libc error cases. Review the generated source and run `cargo check`; type checking alone does not establish equivalence.\n",
+        let readme = format!("# Epoxite recovery workspace\n\nInput: `{}`\nFormat: {}\nArchitecture: {}\nDiscovered function ranges: {}\nReadable functions: {}\n\n**Partial recovery.** `src/lib.rs` only includes supported functions. For unsupported ranges, see `analysis/functions.tsv`. External calls and unresolved targets are in `analysis/calls.txt`. Some recovered functions may require `unsafe` and valid pointers. Original source-level argument, return, aliasing and ownership types are **not guaranteed**. In particular, a nonzero return register does not prove that the original C function returned a value.\n\nArithmetic streams include a generated command-line test harness. Other runnable projects require a recognized main pattern. Otherwise it remains a Rust library of recovered functions. Any runnable reconstruction has validated output only for the tested fixture, not arbitrary inputs or libc error cases. Review the generated source and run `cargo check`; type checking alone does not establish equivalence.\n",
             info.path.display(), info.format, info.arch, info.funcs.len(), recovered);
         fs::write(stage.join("README.md"), readme)?;
         if fs::symlink_metadata(destination).is_ok() {

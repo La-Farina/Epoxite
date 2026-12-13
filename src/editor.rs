@@ -37,6 +37,12 @@ impl Editor {
         text
     }
     pub fn break_group(&mut self) { self.grouped = false; }
+    pub fn rewrite(&mut self,text:&str){
+        self.break_group(); self.before_edit();
+        self.lines=text.split('\n').map(|l|Rc::new(l.to_owned())).collect();
+        self.row=self.row.min(self.lines.len()-1); self.col=self.col.min(self.current_len());
+        self.break_group();
+    }
     fn snapshot(&self) -> Snapshot {
         Snapshot { lines: self.lines.clone(), row: self.row, col: self.col }
     }
