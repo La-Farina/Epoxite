@@ -14,6 +14,32 @@ pub fn encoded(p: &Path) -> bool {
     matches!(extension(p).as_str(), "hex" | "bits")
 }
 pub fn parse(text: &str, bits: bool) -> io::Result<Vec<u8>> {
+    let mut text = text.trim();
+    if let Some(inner) = text.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        text = inner
+    }
+    if !bits && text.trim_start().starts_with("\\x") {
+        let mut bytes = Vec::new();
+        for group in text
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+        {
+            for s in group
+                .strip_prefix("\\x")
+                .ok_or_else(|| invalid("Expected escaped hex bytes"))?
+                .split("\\x")
+            {
+                if s.len() != 2 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(invalid("Expected two digits after each escape"));
+                }
+                bytes.push(u8::from_str_radix(s, 16).map_err(|_| invalid("Invalid hex byte"))?);
+                if bytes.len() > 32 * 1024 * 1024 {
+                    return Err(invalid("Decoded input exceeds 32 MiB"));
+                }
+            }
+        }
+        return Ok(bytes);
+    }
     let width = if bits { 8 } else { 2 };
     let radix = if bits { 2 } else { 16 };
     let mut bytes = Vec::new();
@@ -74,7 +100,7 @@ pub fn configure(mut b: BinaryInfo, requested: Option<&str>) -> io::Result<Binar
     let arch = match given.as_str() {
         "arm64" | "aarch64" => "aarch64",
         "amd64" | "x64" | "x86_64" | "x86-64" => "x86_64",
-        "x86" | "i386" => "x86",
+        "x86" | "i386" | "i686" => "x86",
         "auto" => {
             if b.truncated {
                 "unknown"
@@ -82,11 +108,7 @@ pub fn configure(mut b: BinaryInfo, requested: Option<&str>) -> io::Result<Binar
                 guess(&b.data).unwrap_or("unknown")
             }
         }
-        _ => {
-            return Err(invalid(
-                "Choose --raw aarch64, --raw x86_64 or --raw x86 (inspection only)",
-            ))
-        }
+        _ => return Err(invalid("Choose --raw aarch64, --raw x86_64 or --raw x86")),
     };
     if b.base.checked_add((b.data.len() - 1) as u64).is_none() {
         return Err(invalid("Base address plus input size overflows"));
@@ -132,7 +154,8 @@ pub fn input(
         BinaryInfo::open(path, arch, base)
     }
 }
-pub const HINT: &str = "No clear architecture hint. Specify --raw aarch64 or --raw x86_64.";
+pub const HINT: &str =
+    "No clear architecture hint. Specify --raw aarch64, --raw x86_64 or --raw x86.";
 pub struct Pending {
     pub bin: BinaryInfo,
     pub output: Option<PathBuf>,
@@ -181,6 +204,15 @@ mod tests {
             parse("0x89, F801 f0 c3", false).unwrap(),
             [137, 248, 1, 240, 195]
         );
+    }
+    #[test]
+    fn byte_literals() {
+        assert_eq!(
+            parse("[0x89, 0xf8, 0xc3]", false).unwrap(),
+            [0x89, 0xf8, 0xc3]
+        );
+        assert_eq!(parse(r"\x89\xf8\xc3", false).unwrap(), [0x89, 0xf8, 0xc3]);
+        assert!(parse(r"\x4", false).is_err());
     }
     #[test]
     fn bit_formats() {

@@ -54,9 +54,49 @@ fn symbol_valid(s: &str) -> bool {
         "unsized" | "virtual")
 }
 
+// Handle simple Rust v0 module paths and legacy symbols. Generic,
+// escaped, closure and back-reference forms retain their original names.
+fn rust_path(s:&str)->Option<String>{
+    let mut parts=Vec::new();
+    let mut path=if let Some(mut p)=s.strip_prefix("_R"){
+        let mut depth=1;
+        while let Some(q)=p.strip_prefix("Nv"){depth+=1;p=q;if depth>32{return None}}
+        p=p.strip_prefix('C')?;
+        if let Some(q)=p.strip_prefix('s'){p=q.split_once('_')?.1}
+        for _ in 0..depth{
+            let n=p.bytes().take_while(u8::is_ascii_digit).count();
+            let size=p.get(..n)?.parse::<usize>().ok()?;
+            p=p.get(n..)?;
+            p=p.strip_prefix('_').unwrap_or(p);
+            let name=p.get(..size)?;
+            if name.is_empty(){return None}
+            parts.push(name);
+            p=p.get(size..)?;
+        }
+        if !p.is_empty(){return None}
+        ""
+    }else{s.strip_prefix("_ZN")?.strip_suffix('E')?};
+    let legacy=!path.is_empty();
+    while !path.is_empty(){
+        let n=path.bytes().take_while(u8::is_ascii_digit).count();
+        let size=path.get(..n)?.parse::<usize>().ok()?;
+        if size==0||parts.len()>32{return None}
+        path=path.get(n..)?;
+        parts.push(path.get(..size)?);
+        path=path.get(size..)?;
+    }
+    if legacy{
+        let hash=parts.pop()?.strip_prefix('h')?;
+        if hash.len()!=16||!hash.bytes().all(|b|b.is_ascii_hexdigit()){return None}
+    }
+    if parts.is_empty()||parts.iter().any(|p|!p.bytes().all(|b|b==b'_'||b.is_ascii_alphanumeric())){return None}
+    Some(parts.join("_"))
+}
+
 /// Keep user-visible names when they are known ELF symbol identifiers.
 /// Stripped addresses and non-Rust symbols retain their address-based names.
 pub fn source_name(symbol: &str, address: u64) -> String {
+    if let Some(path)=rust_path(symbol){return format!("rust_{path}_{address:x}")}
     if symbol.starts_with("sub_") || symbol.starts_with('.') || !symbol_valid(symbol)
         || symbol.starts_with("recovered_") {
         format!("recovered_{address:x}")

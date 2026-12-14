@@ -13,7 +13,7 @@ pub(super) fn loading(path: &Path, stage: &str, t: Instant) -> io::Result<()> {
             w: width,
             h: 8,
         },
-        "EPOXITE  1.0b",
+        "EPOXITE  1.1a",
         true,
     );
     s.put(
@@ -45,20 +45,20 @@ pub(super) fn loading(path: &Path, stage: &str, t: Instant) -> io::Result<()> {
     );
     Renderer::new().draw(s)
 }
-pub(super) fn generate(b: &BinaryInfo) -> io::Result<(String, usize)> {
+pub(super) fn generate(b: &BinaryInfo) -> io::Result<crate::lift::Output> {
     let start = Instant::now();
-    let stage = format!("Generating Rust • {} ranges", b.funcs.len());
+    let stage = format!("Generating and checking Rust • {} ranges", b.funcs.len());
     loading(&b.path, &stage, start)?;
     std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn_scoped(scope, move || {
-                let _ = tx.send(b.generated_source());
+                let _ = tx.send(crate::lift::recover(b,false));
             })?;
         let result = loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(v) => break Ok(v),
+                Ok(v) => break v,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => loading(&b.path, &stage, start)?,
                 Err(_) => break Err(io::Error::other("Recovery worker stopped")),
             }

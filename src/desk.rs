@@ -54,7 +54,7 @@ pub(super) fn args() -> Result<Vec<String>, String> {
     };
     let path = || a.get(1).map(Path::new).ok_or("Missing path".to_string());
     match cmd.as_str() {
-        "--version" | "-V" => println!("Epoxite 1.0b"),
+        "--version" | "-V" => println!("Epoxite 1.1a"),
         "themes" => println!("midnight  paper  terminal"),
         "config" => {
             fs::create_dir_all(config()).map_err(|e| e.to_string())?;
@@ -94,7 +94,9 @@ pub(super) fn args() -> Result<Vec<String>, String> {
                 println!("0x{:x}\t{}\t{}", f.address, f.size, f.name.escape_default())
             }
         }
-        "inspect" | "strings" => {
+        "clean"|"readable"|"faithful"=>{a[0]=format!("--{cmd}");return Ok(a);}
+        "lift" => { a[0]="--lift-rust".into(); return Ok(a); }
+        "inspect" | "strings" | "coverage" => {
             a[0] = format!("--{cmd}");
             return Ok(a);
         }
@@ -128,6 +130,7 @@ pub(super) struct Desk {
     pub left: usize,
     pub right: usize,
     pub original: String,
+    coverage: String,
     cache: bool,
     count: usize,
     bindings: Vec<(Key, Key)>,
@@ -238,7 +241,7 @@ fn declaration(s: &str) -> Option<&str> {
 }
 fn identity(b: &BinaryInfo) -> String {
     let mut h = DefaultHasher::new();
-    ("1.0b", &b.data, &b.arch, b.base, b.raw, &b.path).hash(&mut h);
+    ("1.1a", &b.data, &b.arch, b.base, b.raw, &b.path).hash(&mut h);
     format!("{:016x}", h.finish())
 }
 fn word(c: char) -> bool {
@@ -296,7 +299,7 @@ impl App {
             w: width,
             h: height,
         };
-        let caption=if home{"EPOXITE  1.0b".to_string()}else{u.title.clone()};
+        let caption=if home{"EPOXITE  1.1a".to_string()}else{u.title.clone()};
         s.frame(r,&caption,false);
         if home&&y>=2{
             let tag="BINARY  /  RUST";
@@ -380,7 +383,15 @@ impl App {
         } else {
             None
         };
-        let result = match cached{Some(r)=>r,None=>view::generate(b)?};
+        let result = if let Some(r)=cached{
+            self.ui.coverage=fs::read_to_string(dir.join("coverage.tsv")).ok()
+                .and_then(|s|s.strip_prefix(&format!("{key}\n")).map(str::to_owned)).unwrap_or_default();
+            r
+        }else{
+            let output=view::generate(b)?;
+            self.ui.coverage=output.report;
+            (output.source,output.count)
+        };
         self.ui.count = result.1;
         self.ui.names = b
             .funcs
@@ -405,12 +416,13 @@ impl App {
             return Ok(());
         }
         let d = self.workspace.join(".epoxite");
-        if d.is_symlink() || d.join("session").is_symlink() || d.join("analysis").is_symlink() {
+        if d.is_symlink() || d.join("session").is_symlink() || d.join("analysis").is_symlink() || d.join("coverage.tsv").is_symlink() {
             return Err(io::Error::other("Refusing symlinked project metadata"));
         }
         fs::create_dir_all(&d)?;
         let key = identity(b);
         if self.ui.cache && !b.truncated {
+            fs::write(d.join("coverage.tsv"),format!("{key}\n{}",self.ui.coverage))?;
             fs::write(
                 d.join("analysis"),
                 format!("{key}\n{}\n{}", self.ui.count, self.ui.original),
@@ -929,7 +941,8 @@ impl App {
 "Functions"=>self.ui.show(cmd,b.funcs.iter().map(|f|format!("0x{:08x}  {:10}  {}",f.address,if defs.contains(name(f).as_str()){"Name match"}else{"Unmapped"},f.name)).collect()),
 "Strings"=>self.ui.menu(cmd,&program_analysis::strings_report(b)),
 "Calls"=>self.ui.menu(cmd,&decompile_aarch64_calls::report(b)),
-_=>self.ui.menu(cmd,&format!("{} • {} • {} functions/ranges\n{} readable recoveries reported by engine\nName match = symbol matches a generated fn\nUnmapped = no matching generated name\nNo equivalence claim. Check assembly.\nTruncated input: {}",b.format,b.arch,b.funcs.len(),self.ui.count,b.truncated))
+_ if !self.ui.coverage.is_empty()=>self.ui.show(cmd,self.ui.coverage.lines().map(|l|l.replace('\t',"  ")).collect()),
+_=>self.ui.menu(cmd,&format!("{} • {} • {} functions/ranges\n{} generated functions including partial paths\nName match = symbol matches a generated fn\nUnmapped = no matching generated name\nNo equivalence claim. Check assembly.\nTruncated input: {}",b.format,b.arch,b.funcs.len(),self.ui.count,b.truncated))
 }
             }
             _ => {}

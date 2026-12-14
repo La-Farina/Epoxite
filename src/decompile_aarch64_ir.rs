@@ -159,8 +159,8 @@ impl Arena {
             Kind::Num(n) => if *n > 4096 { format!("0x{n:x}_u{}", value.bits) }
                 else { format!("{n}_u{}", value.bits) },
             Kind::Not(v) => format!("!({})", self.expr(*v, depth + 1, budget)?),
-            Kind::Trunc(v) => format!("({} as u32)", self.expr(*v, depth + 1, budget)?),
-            Kind::Extend(v) => format!("({} as u64)", self.expr(*v, depth + 1, budget)?),
+            Kind::Trunc(v) => format!("(({}) as u32)", self.expr(*v, depth + 1, budget)?),
+            Kind::Extend(v) => format!("u64::from({})", self.expr(*v, depth + 1, budget)?),
             Kind::Bin(op, a, b) => {
                 let x = self.expr(*a, depth + 1, budget)?;
                 let y = self.expr(*b, depth + 1, budget)?;
@@ -255,7 +255,7 @@ fn destination(pc: usize, delta: i64, size: usize) -> Option<usize> {
     if offset < 0 || offset % 4 != 0 || offset >= size as i64 { return None; }
     Some(offset as usize)
 }
-fn decode_mask(n: u32, immr: u32, imms: u32, bits: u8) -> Option<u64> {
+pub(crate) fn decode_mask(n: u32, immr: u32, imms: u32, bits: u8) -> Option<u64> {
     if bits == 32 && n != 0 { return None; }
     let pattern = (n << 6) | ((!imms) & 63);
     if pattern == 0 { return None; }
@@ -632,3 +632,31 @@ mod tests {
     }
 }
 
+
+
+#[test]
+fn compound_cast_compiles_and_matches_reference() {
+    use std::{io::Write,process::{Command,Stdio}};
+    let bytes=[0x531b6808u32,0x4b000108,0x4ac06d00,0xd65f03c0]
+        .into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+    let (expr,args,ty)=recover(&bytes).expect("optimized rotate and xor");
+    assert_eq!(args,[32]);
+    let program=format!(r#"
+fn recovered(a:u32)->{ty} {{ {expr} }}
+fn main() {{
+    let mut x=0u32;
+    for _ in 0..65536 {{
+        let expected=x.rotate_left(5)^x.wrapping_mul(31);
+        assert_eq!(u64::from(recovered(x)),u64::from(expected));
+        x=x.wrapping_add(0x9e3779b9);
+    }}
+}}"#);
+    let path=std::env::current_exe().unwrap().with_file_name(format!("epoxite-cast-{}",std::process::id()));
+    let mut compiler=Command::new("rustc").args(["--edition=2021","-o"]).arg(&path).arg("-")
+        .stdin(Stdio::piped()).spawn().unwrap();
+    compiler.stdin.take().unwrap().write_all(program.as_bytes()).unwrap();
+    assert!(compiler.wait().unwrap().success());
+    let result=Command::new(&path).status();
+    std::fs::remove_file(path).unwrap();
+    assert!(result.unwrap().success());
+}

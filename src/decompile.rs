@@ -74,6 +74,7 @@ struct State {
     regs: [Option<Expr>; 16],
     locals: BTreeMap<i32, Expr>,
     flags: Option<Flags>,
+    cdecl: bool,
     pushed_rbp: bool,
     frame: bool,
 }
@@ -84,16 +85,18 @@ impl State {
                                   (1, "d", 4), (8, "e", 5), (9, "f", 6)] {
             regs[reg] = Some(Expr::new(name, args));
         }
-        Self { regs, locals: BTreeMap::new(), flags: None, pushed_rbp: false, frame: false }
+        Self { regs, cdecl:false, locals: BTreeMap::new(), flags: None, pushed_rbp: false, frame: false }
     }
     fn get(&self, op: &Operand) -> Option<Expr> {
         match *op {
+            Operand::Arg(i) => Some(Expr::new(*["a","b","c","d","e","f"].get(i)?,i+1)),
             Operand::Reg(i) => self.regs.get(i)?.clone(),
             Operand::Local(offset) => self.locals.get(&offset).cloned(),
         }
     }
     fn set(&mut self, op: &Operand, value: Expr) -> Option<()> {
         match *op {
+            Operand::Arg(_) => return None,
             Operand::Reg(i) => *self.regs.get_mut(i)? = Some(value),
             Operand::Local(offset) => {
                 // Reject overlapping 32-bit slots rather than silently
@@ -109,7 +112,7 @@ impl State {
 }
 
 #[derive(Clone, Copy)]
-enum Operand { Reg(usize), Local(i32) }
+enum Operand { Arg(usize), Reg(usize), Local(i32) }
 
 fn i32_at(bytes: &[u8], pos: usize) -> Option<i32> {
     Some(i32::from_le_bytes(bytes.get(pos..pos.checked_add(4)?)?.try_into().ok()?))
@@ -122,7 +125,7 @@ fn rel_target(after: usize, distance: i32, size: usize) -> Option<usize> {
 
 // Decode a limited ModRM register or verified RBP-relative stack local.
 // `pos` points at the ModRM byte, `rex` is the optional REX prefix byte.
-fn modrm(bytes: &[u8], pos: usize, rex: u8, frame: bool) -> Option<(usize, Operand, usize)> {
+fn modrm(bytes: &[u8], pos: usize, rex: u8, state: &State) -> Option<(usize, Operand, usize)> {
     let byte = *bytes.get(pos)?;
     let mode = byte >> 6;
     let reg = (((byte >> 3) & 7) as usize) + if rex & 4 != 0 { 8 } else { 0 };
@@ -131,7 +134,19 @@ fn modrm(bytes: &[u8], pos: usize, rex: u8, frame: bool) -> Option<(usize, Opera
     if mode == 3 { return Some((reg, Operand::Reg(rm), pos + 1)); }
     // Never invent values for pointers or globals. Only stack slots after
     // a verified `push rbp; mov rbp, rsp` frame setup are supported.
-    if !frame || rm_low != 5 || rex & 1 != 0 { return None; }
+    if state.cdecl {
+        // Only unmodified ESP and aligned, positive argument offsets. No
+        // writes to arguments or implicit guesses about a frame pointer.
+        if rm_low!=4 || *bytes.get(pos+1)?!=0x24{return None}
+        let (offset,end)=match mode{
+            1=>(*bytes.get(pos+2)? as i8 as i32,pos+3),
+            2=>(i32_at(bytes,pos+2)?,pos+6),
+            _=>return None,
+        };
+        if !(4..=24).contains(&offset)||offset%4!=0{return None}
+        return Some((reg,Operand::Arg(offset as usize/4-1),end))
+    }
+    if !state.frame || rm_low != 5 || rex & 1 != 0 { return None; }
     let (offset, end) = match mode {
         1 => (*bytes.get(pos + 1)? as i8 as i32, pos + 2),
         2 => (i32_at(bytes, pos + 1)?, pos + 5),
@@ -188,6 +203,10 @@ fn execute(bytes: &[u8], mut pc: usize, mut state: State,
     for _ in 0..MAX_INSTRUCTIONS {
         if pc >= bytes.len().min(4096) || !seen.insert(pc) { return None; }
         let rest = &bytes[pc..];
+        if state.cdecl{
+            if state.regs[4].is_some()||matches!(rest[0],0x40..=0x4f|0x55|0x5d|0xc9){return None}
+            if rest.starts_with(&[0xf3,0x0f,0x1e,0xfb]){pc+=4;continue}
+        }
         if rest.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa]) { pc += 4; continue; }
         if rest.starts_with(&[0x66, 0x90]) { pc += 2; continue; }
         if rest.starts_with(&[0x0f, 0x1f]) { return None; } // multi-byte NOP encoding not yet decoded
@@ -276,7 +295,7 @@ fn execute(bytes: &[u8], mut pc: usize, mut state: State,
         if matches!(op, 0x89 | 0x8b | 0x01 | 0x03 | 0x29 | 0x2b |
                            0x21 | 0x23 | 0x09 | 0x0b | 0x31 | 0x33 |
                            0x39 | 0x3b | 0x85) {
-            let (reg, rm, end) = modrm(bytes, pos, rex, state.frame)?;
+            let (reg, rm, end) = modrm(bytes, pos, rex, &state)?;
             let left = Operand::Reg(reg);
             let (dst, src) = match op {
                 0x8b | 0x03 | 0x2b | 0x23 | 0x0b | 0x33 | 0x3b => (left, rm),
@@ -308,15 +327,20 @@ fn execute(bytes: &[u8], mut pc: usize, mut state: State,
         }
         if op == 0x0f {
             let opcode = *bytes.get(pos)?; pos += 1;
+            if (0xc8..=0xcf).contains(&opcode){
+                let reg=usize::from(opcode&7)+if rex&1!=0{8}else{0};
+                state.regs[reg]=Some(state.regs[reg].as_ref()?.unary("swap_bytes")?);
+                pc=pos;continue;
+            }
             if opcode == 0xaf {
-                let (reg, rm, end) = modrm(bytes, pos, rex, state.frame)?;
+                let (reg, rm, end) = modrm(bytes, pos, rex, &state)?;
                 let value = state.regs[reg].as_ref()?.binary(&state.get(&rm)?, "mul")?;
                 state.regs[reg] = Some(value);
                 state.flags = None;
                 pc = end; continue;
             }
             if (0x40..=0x4f).contains(&opcode) {
-                let (reg, rm, end) = modrm(bytes, pos, rex, state.frame)?;
+                let (reg, rm, end) = modrm(bytes, pos, rex, &state)?;
                 let cond = state.flags.as_ref()?.condition(opcode & 15)?;
                 let yes = state.get(&rm)?;
                 let no = state.regs[reg].clone()?;
@@ -326,9 +350,10 @@ fn execute(bytes: &[u8], mut pc: usize, mut state: State,
                 pc = end; continue;
             }
             if (0x90..=0x9f).contains(&opcode) {
-                let (regfield, rm, end) = modrm(bytes, pos, rex, state.frame)?;
+                let (regfield, rm, end) = modrm(bytes, pos, rex, &state)?;
                 if regfield != 0 { return None; }
                 let Operand::Reg(reg) = rm else { return None; };
+                if rex==0&&reg>=4{return None}
                 let prior = state.regs.get(reg)?.as_ref()?;
                 if prior.text != "0" { return None; } // must know upper 24 bits are zero
                 let cond = state.flags.as_ref()?.condition(opcode & 15)?;
@@ -339,7 +364,7 @@ fn execute(bytes: &[u8], mut pc: usize, mut state: State,
             return None;
         }
         if op == 0x83 || op == 0x81 {
-            let (group, rm, end) = modrm(bytes, pos, rex, state.frame)?;
+            let (group, rm, end) = modrm(bytes, pos, rex, &state)?;
             let imm = if op == 0x83 { *bytes.get(end)? as i8 as i32 } else { i32_at(bytes, end)? };
             let after = end + if op == 0x83 { 1 } else { 4 };
             if group == 7 { state.flags = Some(Flags::Compare(state.get(&rm)?, Expr::num(imm))); }
@@ -352,14 +377,14 @@ fn execute(bytes: &[u8], mut pc: usize, mut state: State,
             pc = after; continue;
         }
         if op == 0xc7 {
-            let (group, rm, end) = modrm(bytes, pos, rex, state.frame)?;
+            let (group, rm, end) = modrm(bytes, pos, rex, &state)?;
             if group != 0 { return None; }
             let imm = i32_at(bytes, end)?;
             state.set(&rm, Expr::num(imm))?;
             pc = end + 4; continue;
         }
         if op == 0x6b || op == 0x69 {
-            let (reg, rm, end) = modrm(bytes, pos, rex, state.frame)?;
+            let (reg, rm, end) = modrm(bytes, pos, rex, &state)?;
             let imm = if op == 0x6b { *bytes.get(end)? as i8 as i32 } else { i32_at(bytes, end)? };
             let after = end + if op == 0x6b { 1 } else { 4 };
             state.regs[reg] = Some(state.get(&rm)?.binary(&Expr::num(imm), "mul")?);
@@ -367,11 +392,13 @@ fn execute(bytes: &[u8], mut pc: usize, mut state: State,
             pc = after; continue;
         }
         if op == 0xc1 || op == 0xd1 {
-            let (group, rm, end) = modrm(bytes, pos, rex, state.frame)?;
+            let (group, rm, end) = modrm(bytes, pos, rex, &state)?;
             let shift = if op == 0xc1 { *bytes.get(end)? } else { 1 };
             if shift > 31 { return None; }
             let updated = state.get(&rm)?;
             let text = match group {
+                0 => format!("({}).rotate_left({})",updated.text,shift),
+                1 => format!("({}).rotate_right({})",updated.text,shift),
                 4 => format!("({}).wrapping_shl({})", updated.text, shift),
                 5 => format!("((({}) as u32) >> {}) as i32", updated.text, shift),
                 7 => format!("({}) >> {}", updated.text, shift),
@@ -383,7 +410,7 @@ fn execute(bytes: &[u8], mut pc: usize, mut state: State,
             pc = end + if op == 0xc1 { 1 } else { 0 }; continue;
         }
         if op == 0xf7 {
-            let (group, rm, end) = modrm(bytes, pos, rex, state.frame)?;
+            let (group, rm, end) = modrm(bytes, pos, rex, &state)?;
             let input = state.get(&rm)?;
             let updated = match group {
                 2 => Expr::new(format!("!({})", input.text), input.args),
@@ -396,7 +423,7 @@ fn execute(bytes: &[u8], mut pc: usize, mut state: State,
             pc = end; continue;
         }
         if op == 0xff {
-            let (group, rm, end) = modrm(bytes, pos, rex, state.frame)?;
+            let (group, rm, end) = modrm(bytes, pos, rex, &state)?;
             let input = state.get(&rm)?;
             let updated = match group {
                 0 => input.binary(&Expr::num(1), "add")?,
@@ -420,6 +447,15 @@ pub fn recover_x86_64(bytes: &[u8]) -> Option<(String, usize)> {
     let result = execute(bytes, 0, State::new(), HashSet::new(), 0)?;
     if result.args > 6 { return None; }
     Some((result.text, result.args))
+}
+
+pub fn recover_i386(bytes:&[u8])->Option<(String,usize)>{
+    if bytes.is_empty() || bytes.len()>4096{return None}
+    let mut state=State::new();
+    state.regs.fill(None);
+    state.cdecl=true;
+    let v=execute(bytes,0,state,HashSet::new(),0)?;
+    Some((v.text,v.args))
 }
 
 #[cfg(test)]

@@ -37,8 +37,15 @@ pub fn export(info: &BinaryInfo, destination: &Path) -> io::Result<usize> {
     let result = (|| {
         fs::create_dir(stage.join("src"))?;
         fs::create_dir(stage.join("analysis"))?;
-        let (source, recovered) = info.generated_source();
-        if info.raw && recovered==0{return Err(io::Error::other("No supported raw function recovered"))}
+        let output=crate::lift::recover(info,false)?;
+        if output.count==0{return Err(io::Error::other("No recovered functions. See --coverage"))}
+        fs::write(stage.join("analysis/coverage.tsv"),&output.report)?;
+        let coverage:std::collections::BTreeMap<_,_>=output.report.lines().filter_map(|line|{
+            let mut cells=line.split('\t');
+            let addr=u64::from_str_radix(cells.next()?.strip_prefix("0x")?,16).ok()?;
+            Some((addr,cells.nth(1)?))
+        }).collect();
+        let (source,recovered)=(output.source,output.count);
         if source.starts_with(crate::linear::MARKER){
             fs::write(stage.join("src/main.rs"),"include!(\"lib.rs\");\n")?;
         }
@@ -64,12 +71,12 @@ fn main() {
             crate_name(destination));
         fs::write(stage.join("Cargo.toml"), cargo)?;
         let mut table = String::from("address\tbytes\tsymbol\tstatus\trust_function\tsignature_confidence\n");
-        for f in info.funcs.iter().take(2000) {
+        for f in &info.funcs {
             let name = crate::decompile_aarch64_cfg::source_name(&f.name, f.address);
-            let found = source.contains(&format!("pub fn {name}(")) ||
-                        source.contains(&format!("pub unsafe fn {name}("));
+            let status = coverage.get(&f.address).copied().unwrap_or("skipped");
+            let found = status!="skipped";
             table.push_str(&format!("0x{:x}\t{}\t{}\t{}\t{}\t{}\n", f.address, f.size,
-                field(&f.name), if found { "readable" } else { "unsupported" },
+                field(&f.name), status,
                 if found { name.as_str() } else { "-" },
                 if found { "ABI-width inferred; source signature unknown" } else { "-" }));
         }
@@ -78,7 +85,7 @@ fn main() {
         fs::write(stage.join("analysis/audit.txt"), crate::program_analysis::report(info))?;
         fs::write(stage.join("analysis/calls.dot"), crate::program_analysis::graph_dot(info))?;
         fs::write(stage.join("analysis/strings.tsv"), crate::program_analysis::strings_report(info))?;
-        let readme = format!("# Epoxite recovery workspace\n\nInput: `{}`\nFormat: {}\nArchitecture: {}\nDiscovered function ranges: {}\nReadable functions: {}\n\n**Partial recovery.** `src/lib.rs` only includes supported functions. For unsupported ranges, see `analysis/functions.tsv`. External calls and unresolved targets are in `analysis/calls.txt`. Some recovered functions may require `unsafe` and valid pointers. Original source-level argument, return, aliasing and ownership types are **not guaranteed**. In particular, a nonzero return register does not prove that the original C function returned a value.\n\nArithmetic streams include a generated command-line test harness. Other runnable projects require a recognized main pattern. Otherwise it remains a Rust library of recovered functions. Any runnable reconstruction has validated output only for the tested fixture, not arbitrary inputs or libc error cases. Review the generated source and run `cargo check`; type checking alone does not establish equivalence.\n",
+        let readme = format!("# Epoxite recovery workspace\n\nInput: `{}`\nFormat: {}\nArchitecture: {}\nDiscovered function ranges: {}\nGenerated functions including partial paths: {}\n\n**Partial recovery.** `src/lib.rs` only includes supported functions. See `analysis/coverage.tsv` for exact status and diagnostics. Register wrappers use integer argument words and byte offsets into the supplied memory buffer. Partial functions can return an error after changing memory. For unsupported ranges, see `analysis/functions.tsv`. External calls and unresolved targets are in `analysis/calls.txt`. Some recovered functions may require `unsafe` and valid pointers. Original source-level argument, return, aliasing and ownership types are **not guaranteed**. In particular, a nonzero return register does not prove that the original C function returned a value.\n\nArithmetic streams include a generated command-line test harness. Other runnable projects require a recognized main pattern. Otherwise it remains a Rust library of recovered functions. Any runnable reconstruction has validated output only for the tested fixture, not arbitrary inputs or libc error cases. Review the generated source and run `cargo check`; type checking alone does not establish equivalence.\n",
             info.path.display(), info.format, info.arch, info.funcs.len(), recovered);
         fs::write(stage.join("README.md"), readme)?;
         if fs::symlink_metadata(destination).is_ok() {

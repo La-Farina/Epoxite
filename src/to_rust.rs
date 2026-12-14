@@ -21,6 +21,11 @@ fn standalone(path: &Path) -> io::Result<String> {
 
     let binary = crate::binary::BinaryInfo::open(path, None, 0)?;
     let (source, _) = binary.generated_source();
+    if !source.contains("pub fn main() -> i32 {") && !source.contains("pub mod epoxite_byte_summary_main {") {
+        if let Some(program) = crate::lift::simple_program(&binary) {
+            return Ok(program);
+        }
+    }
     let entry = if source.lines().any(|line| line == "pub mod epoxite_byte_summary_main {") {
         "recovered::epoxite_byte_summary_main::run()"
     } else if source.lines().any(|line| line == "pub fn main() -> i32 {") {

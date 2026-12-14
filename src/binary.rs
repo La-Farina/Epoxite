@@ -1,4 +1,4 @@
-//! Small, conservative ELF loader and x86-64/AArch64 recovery prototype.
+//! Small, conservative ELF loader and x86/x86-64/AArch64 recovery prototype.
 //! No claims of universal decompilation: unsupported instructions are rejected.
 use std::fs::File;
 use std::io::{self, Read};
@@ -51,7 +51,7 @@ fn u64_at(b: &[u8], n: usize) -> Option<u64> {
 }
 fn cstr(data: &[u8], n: usize) -> String {
     if n >= data.len() { return String::new(); }
-    let end = data[n..].iter().position(|v| *v == 0).unwrap_or(data.len() - n);
+    let end = data[n..].iter().take(4096).position(|v| *v == 0).unwrap_or((data.len() - n).min(4096));
     String::from_utf8_lossy(&data[n..n + end]).into_owned()
 }
 fn checked_slice(data: &[u8], offset: u64, size: u64) -> Option<&[u8]> {
@@ -82,7 +82,7 @@ fn unwind_functions(data: &[u8], sections: &[Section], text: &Section) -> Vec<Fu
     }
     starts.sort_unstable();
     starts.dedup();
-    if starts.len() > 2000 { starts.truncate(2000); }
+    if starts.len() > 8192 { starts.truncate(8192); }
     let mut found = Vec::with_capacity(starts.len());
     for (i, &address) in starts.iter().enumerate() {
         let next = starts.get(i + 1).copied().unwrap_or(end).min(end);
@@ -142,59 +142,66 @@ impl BinaryInfo {
         let b = &self.data;
         let class = b.get(4).copied();
         let endian = b.get(5).copied();
-        self.format = match class { Some(2) => "ELF64", Some(1) => "ELF32 (inspection only)", _ => "Malformed ELF" }.into();
-        if class != Some(2) || endian != Some(1) {
+        self.format = match class { Some(2) => "ELF64", Some(1) => "ELF32", _ => "Malformed ELF" }.into();
+        let small = class == Some(1);
+        if (!small && class != Some(2)) || endian != Some(1) {
             self.arch = "unsupported ELF class/endianness".into();
             return;
         }
         self.arch = match u16_at(b, 18) {
-            Some(62) => "x86_64", Some(183) => "aarch64", Some(3) => "x86",
+            Some(62) if !small => "x86_64", Some(183) if !small => "aarch64", Some(3) if small => "x86",
             Some(243) => "riscv", _ => "unknown",
         }.into();
-        self.entry = u64_at(b, 24).unwrap_or(0);
-        let shoff = u64_at(b, 40).unwrap_or(0);
-        let shentsize = u16_at(b, 58).unwrap_or(0) as u64;
-        let shnum = (u16_at(b, 60).unwrap_or(0) as usize).min(8192);
-        let shstrndx = u16_at(b, 62).unwrap_or(0) as usize;
-        if shentsize < 64 || shnum == 0 { return; }
+        let relocatable = u16_at(b,16)==Some(1);
+        let word = |x,y| if small {u32_at(b,x).map(u64::from)}else{u64_at(b,y)};
+        self.entry = word(24,24).unwrap_or(0);
+        let shoff = word(32,40).unwrap_or(0);
+        let (hdr,minsec,minsym) = if small {(46,40,16)}else{(58,64,24)};
+        let shentsize = u16_at(b, hdr).unwrap_or(0) as u64;
+        let shnum = (u16_at(b, hdr+2).unwrap_or(0) as usize).min(8192);
+        let shstrndx = u16_at(b, hdr+4).unwrap_or(0) as usize;
+        if shentsize < minsec || shnum == 0 { crate::lift::discover(self,None); return; }
         let mut sections = Vec::new();
         for i in 0..shnum {
             let Some(off) = shoff.checked_add((i as u64).saturating_mul(shentsize)) else { break; };
             let Ok(off) = usize::try_from(off) else { break; };
-            if b.get(off..off + 64).is_none() { break; }
+            if b.get(off..off.saturating_add(minsec as usize)).is_none() { break; }
             sections.push(Section {
                 name_offset: u32_at(b, off).unwrap_or(0),
                 sh_type: u32_at(b, off + 4).unwrap_or(0),
-                address: u64_at(b, off + 16).unwrap_or(0),
-                offset: u64_at(b, off + 24).unwrap_or(0),
-                size: u64_at(b, off + 32).unwrap_or(0),
-                link: u32_at(b, off + 40).unwrap_or(0),
-                entsize: u64_at(b, off + 56).unwrap_or(0),
+                address: word(off+12,off+16).unwrap_or(0),
+                offset: word(off+16,off+24).unwrap_or(0),
+                size: word(off+20,off+32).unwrap_or(0),
+                link: u32_at(b, off + if small{24}else{40}).unwrap_or(0),
+                entsize: word(off+36,off+56).unwrap_or(0),
                 name: String::new(),
             });
         }
         if let Some(shstr) = sections.get(shstrndx).and_then(|s| checked_slice(b, s.offset, s.size)) {
             for s in &mut sections { s.name = cstr(shstr, s.name_offset as usize); }
         }
-        let Some(text) = sections.iter().find(|s| s.name == ".text") else { return; };
-        let text_addr = text.address;
-        let text_off = text.offset;
-        let text_size = text.size;
+        let text = sections.iter().find(|s| s.name == ".text");
+        let mut remaining = 100_000u64;
         for symtab in &sections {
-            if (symtab.sh_type != 2 && symtab.sh_type != 11) || symtab.entsize < 24 { continue; }
+            if (symtab.sh_type != 2 && symtab.sh_type != 11) || symtab.entsize < minsym { continue; }
             let Some(strings) = sections.get(symtab.link as usize)
                 .and_then(|s| checked_slice(b, s.offset, s.size)) else { continue; };
-            let count = (symtab.size / symtab.entsize).min(50000);
+            let count = (symtab.size / symtab.entsize).min(remaining);
+            remaining -= count;
             for i in 0..count {
                 let Some(off) = symtab.offset.checked_add(i.saturating_mul(symtab.entsize)) else { break; };
                 let Ok(off) = usize::try_from(off) else { break; };
-                if b.get(off..off + 24).is_none() { break; }
-                if b[off + 4] & 0x0f != 2 { continue; }
-                let addr = u64_at(b, off + 8).unwrap_or(0);
-                let size = u64_at(b, off + 16).unwrap_or(0);
-                if size == 0 || size > 1_000_000 || addr < text_addr || addr >= text_addr.saturating_add(text_size) { continue; }
-                let Some(delta) = addr.checked_sub(text_addr) else { continue; };
-                let Some(fileoff) = text_off.checked_add(delta) else { continue; };
+                if b.get(off..off.saturating_add(minsym as usize)).is_none() { break; }
+                if b[off + if small{12}else{4}] & 0x0f != 2 { continue; }
+                let idx = u16_at(b,off+if small{14}else{6}).unwrap_or(0);
+                let Some(sec)=sections.get(idx as usize) else { continue };
+                if sec.name!=".text" && !sec.name.starts_with(".text.") {continue}
+                let value = word(off+4,off+8).unwrap_or(0);
+                let size = word(off+8,off+16).unwrap_or(0);
+                let Some(delta)=value.checked_sub(sec.address) else {continue};
+                if size == 0 || size > 1_000_000 || delta.saturating_add(size)>sec.size {continue}
+                let Some(fileoff) = sec.offset.checked_add(delta) else { continue; };
+                let addr = if relocatable && sec.name!=".text" {fileoff} else {value};
                 let Ok(fileoff) = usize::try_from(fileoff) else { continue; };
                 let Ok(size) = usize::try_from(size) else { continue; };
                 if b.get(fileoff..fileoff.saturating_add(size)).is_none() { continue; }
@@ -205,11 +212,23 @@ impl BinaryInfo {
         }
         self.funcs.sort_by_key(|s| s.address);
         self.funcs.dedup_by_key(|s| s.address);
-        // Supplement missing/stripped symbols with unwind-table function starts.
-        self.funcs.extend(unwind_functions(b, &sections, text));
-        self.funcs.sort_by_key(|s| s.address);
-        self.funcs.dedup_by_key(|s| s.address);
+        let region = |s:&Section| -> Option<_> {
+            checked_slice(&self.data,s.offset,s.size)?;
+            Some((s.address,usize::try_from(s.offset).ok()?,usize::try_from(s.size).ok()?))
+        };
+        let code=text.and_then(region);
+        let frame=sections.iter().find(|s|s.name==".eh_frame").and_then(region);
+        let hdr=text.map(|s|unwind_functions(&self.data,&sections,s)).unwrap_or_default();
+        if !relocatable {
+            if let (Some(code),Some(frame))=(code,frame){crate::lift::frames(self,code,frame)}
+            self.funcs.extend(hdr);
+            self.funcs.sort_by_key(|s|s.address);
+            self.funcs.dedup_by_key(|s|s.address);
+            crate::lift::discover(self,code);
+        }
         if self.funcs.is_empty() {
+            let Some(text)=text.filter(|s|s.size>0) else {return};
+            let (text_addr,text_off,text_size)=(text.address,text.offset,text.size);
             if let Ok(offset) = usize::try_from(text_off) {
                 self.funcs.push(Function {
                     name: ".text (symbols stripped)".into(),
@@ -218,7 +237,7 @@ impl BinaryInfo {
                 });
             }
         }
-        if self.funcs.len() > 2000 { self.funcs.truncate(2000); }
+        if self.funcs.len() > 8192 { self.funcs.truncate(8192); }
     }
 
     pub fn bytes_for(&self, func: &Function) -> &[u8] {
@@ -287,11 +306,14 @@ impl BinaryInfo {
         code.push_str("//! Conservatively modeled x86-64 and AArch64; v0.5 can lift simple loops to structured Rust.\n");
         code.push_str("//! Unrecognized instructions/functions are intentionally not invented.\n\n");
         let mut recovered = 0;
-        if self.arch == "x86_64" {
+        if self.arch == "x86_64" || self.arch=="x86" {
             for func in self.funcs.iter().take(300) {
                 if func.name.starts_with('.') { continue; }
-                if let Some((body, args)) = crate::decompile::recover_x86_64(self.bytes_for(func))
-                    .or_else(|| recover_x86_leaf(self.bytes_for(func))) {
+                let recovered_leaf=if self.arch=="x86"{
+                    crate::decompile::recover_i386(self.bytes_for(func))
+                }else{crate::decompile::recover_x86_64(self.bytes_for(func))
+                    .or_else(|| recover_x86_leaf(self.bytes_for(func)))};
+                if let Some((body, args)) = recovered_leaf {
                     let legacy = format!("recovered_{:x}", func.address);
                     let name = crate::decompile_aarch64_cfg::source_name(&func.name, func.address);
                     let params = (0..args).map(|i| format!("{}: i32", ["a", "b", "c", "d", "e", "f"][i]))
@@ -374,7 +396,7 @@ impl BinaryInfo {
                 || program.starts_with("// Recovered Go Test 4 program") => return (program, 1),
             other => other,
         };
-        let (mut source, mut count) = self.generated_source_without_literals();
+        let (mut source, mut count) = self.generated_source_without_literals(&self.funcs);
         if self.arch == "aarch64" || self.arch == "arm64" {
             let mut seen = std::collections::BTreeSet::new();
             let mut emitted = std::collections::BTreeSet::new();
@@ -417,14 +439,22 @@ impl BinaryInfo {
         (source, count)
     }
 
-    fn generated_source_without_literals(&self) -> (String, usize) {
+    pub(crate) fn source_for(&self,f:&Function)->Option<String>{
+        if self.truncated || f.size>4096 || f.name.starts_with('.') { return None }
+        let (source,n)=self.generated_source_without_literals(std::slice::from_ref(f));
+        (n==1).then_some(source)
+    }
+    fn generated_source_without_literals(&self,functions:&[Function]) -> (String, usize) {
         let mut output = String::new();
         let mut recovered = 0;
-        if self.arch == "x86_64" {
-            for func in self.funcs.iter().take(300) {
+        if self.arch == "x86_64" || self.arch=="x86" {
+            for func in functions.iter().take(300) {
                 if func.name.starts_with('.') { continue; }
-                if let Some((body, args)) = crate::decompile::recover_x86_64(self.bytes_for(func))
-                    .or_else(|| recover_x86_leaf(self.bytes_for(func))) {
+                let recovered_leaf=if self.arch=="x86"{
+                    crate::decompile::recover_i386(self.bytes_for(func))
+                }else{crate::decompile::recover_x86_64(self.bytes_for(func))
+                    .or_else(|| recover_x86_leaf(self.bytes_for(func)))};
+                if let Some((body, args)) = recovered_leaf {
                     let name = crate::decompile_aarch64_cfg::source_name(&func.name, func.address);
                     let params = (0..args).map(|i| format!("{}: i32", ["a", "b", "c", "d", "e", "f"][i]))
                         .collect::<Vec<_>>().join(", ");
@@ -434,7 +464,7 @@ impl BinaryInfo {
             }
         } else if self.arch == "aarch64" || self.arch == "arm64" {
             let calls = crate::decompile_aarch64_calls::calls(self);
-            for func in self.funcs.iter().take(300) {
+            for func in functions.iter().take(300) {
                 if func.name.starts_with('.') { continue; }
                 let name = crate::decompile_aarch64_cfg::source_name(&func.name, func.address);
                 // A verified, bounded GCC-O0 sieve lift: allow removal of the

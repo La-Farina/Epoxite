@@ -1,0 +1,179 @@
+// Support for translated register and memory operations. No host pointers.
+type R<T> = Result<T, &'static str>;
+const STACK: u64 = 0x7000_0000;
+pub(super) struct Cpu<'a> {
+    r: [u64; 32],
+    v: [[u32; 4]; 32],
+    stack: Vec<u8>,
+    mem: &'a mut [u8],
+    z: bool,
+    n: bool,
+    c: bool,
+    o: bool,
+    p: bool,
+    valid: u8,
+    fuel: u64,
+}
+fn mask(w: u8) -> u64 {
+    u64::MAX >> (64 - w)
+}
+fn sx(x: u64, w: u8) -> u64 {
+    (((x << (64 - w)) as i64) >> (64 - w)) as u64
+}
+fn shift(x: u64, k: u64, w: u8, kind: u8) -> u64 {
+    let x = x & mask(w);
+    let n = (k & if w == 64 { 63 } else { 31 }) as u32;
+    (match kind {
+        0 => x << n,
+        1 => x >> n,
+        2 => ((sx(x, w) as i64) >> n) as u64,
+        3 => {
+            if w == 64 {
+                x.rotate_right(n)
+            } else {
+                (x >> (n % w as u32)) | (x << ((w as u32 - n % w as u32) % w as u32))
+            }
+        }
+        _ => {
+            if w == 64 {
+                x.rotate_left(n)
+            } else {
+                (x << (n % w as u32)) | (x >> ((w as u32 - n % w as u32) % w as u32))
+            }
+        }
+    }) & mask(w)
+}
+impl<'a> Cpu<'a> {
+    fn new(args: &[u64], mem: &'a mut [u8], abi: u8) -> R<Self> {
+        let mut s = Self {
+            r: [0; 32],
+            v: [[0; 4]; 32],
+            stack: vec![0; 65536],
+            mem,
+            z: false,
+            n: false,
+            c: false,
+            o: false,
+            p: false,
+            valid: 0,
+            fuel: 20_000_000,
+        };
+        let regs: &[usize] = match abi {
+            0 => &[0, 1, 2, 3, 4, 5, 6, 7],
+            1 => &[7, 6, 2, 1, 8, 9],
+            _ => &[],
+        };
+        let word = if abi == 2 { 4 } else { 8 };
+        let sp = STACK + 61440 - if abi == 0 { 0 } else { word };
+        s.r[if abi == 0 { 31 } else { 4 }] = sp;
+        if args.len() > 64 {
+            return Err("too many machine arguments");
+        }
+        for (i, &x) in args.iter().enumerate() {
+            if i < regs.len() {
+                s.r[regs[i]] = x
+            } else {
+                s.store(
+                    sp + word * ((i - regs.len()) as u64 + u64::from(abi != 0)),
+                    x,
+                    word as u8 * 8,
+                )?;
+            }
+        }
+        Ok(s)
+    }
+    fn tick(&mut self, cost: u64) -> R<()> {
+        self.fuel = self
+            .fuel
+            .checked_sub(cost)
+            .ok_or("execution budget exhausted")?;
+        Ok(())
+    }
+    fn load(&self, a: u64, w: u8) -> R<u64> {
+        let n = usize::from(w / 8);
+        let (src, off) = if a >= STACK {
+            (&self.stack[..], a - STACK)
+        } else {
+            (&self.mem[..], a)
+        };
+        let p = usize::try_from(off).map_err(|_| "address overflow")?;
+        let mut b = [0u8; 8];
+        b[..n].copy_from_slice(
+            src.get(p..p.saturating_add(n))
+                .ok_or("read beyond supplied memory")?,
+        );
+        Ok(u64::from_le_bytes(b))
+    }
+    fn store(&mut self, a: u64, x: u64, w: u8) -> R<()> {
+        let n = usize::from(w / 8);
+        let (dst, off) = if a >= STACK {
+            (&mut self.stack[..], a - STACK)
+        } else {
+            (&mut self.mem[..], a)
+        };
+        let p = usize::try_from(off).map_err(|_| "address overflow")?;
+        dst.get_mut(p..p.saturating_add(n))
+            .ok_or("write beyond supplied memory")?
+            .copy_from_slice(&x.to_le_bytes()[..n]);
+        Ok(())
+    }
+    fn load_vec(&self, a: u64) -> R<[u32; 4]> {
+        let mut lanes = [0; 4];
+        for (i, x) in lanes.iter_mut().enumerate() {
+            *x = self.load(a.wrapping_add(i as u64 * 4), 32)? as u32;
+        }
+        Ok(lanes)
+    }
+    fn store_vec(&mut self, a: u64, v: [u32; 4]) -> R<()> {
+        for (i, x) in v.into_iter().enumerate() {
+            self.store(a.wrapping_add(i as u64 * 4), x as u64, 32)?;
+        }
+        Ok(())
+    }
+    // Carry is stored as borrow after subtraction on both targets.
+    fn flags(&mut self, a: u64, b: u64, r: u64, w: u8, kind: u8) {
+        let m = mask(w);
+        let sign = 1u64 << (w - 1);
+        let (a, b, r) = (a & m, b & m, r & m);
+        let last = (self.c, self.valid & 4);
+        self.z = r == 0;
+        self.n = (r & sign) != 0;
+        self.p = (r as u8).count_ones() % 2 == 0;
+        self.valid = 31;
+        match kind {
+            0 | 3 => {
+                self.c = r < a;
+                self.o = (!(a ^ b) & (a ^ r) & sign) != 0
+            }
+            1 | 4 => {
+                self.c = a < b;
+                self.o = ((a ^ b) & (a ^ r) & sign) != 0
+            }
+            2 => {
+                self.c = false;
+                self.o = false
+            }
+            _ => self.valid = 19,
+        }
+        if kind == 3 || kind == 4 {
+            self.c = last.0;
+            self.valid = self.valid & !4 | last.1
+        }
+    }
+    fn cond(&self, k: u8) -> R<bool> {
+        let need = [8, 4, 1, 5, 2, 16, 10, 11][(k / 2) as usize];
+        if self.valid & need != need {
+            return Err("condition depends on unresolved flags");
+        }
+        Ok((match k / 2 {
+            0 => self.o,
+            1 => self.c,
+            2 => self.z,
+            3 => self.c || self.z,
+            4 => self.n,
+            5 => self.p,
+            6 => self.n != self.o,
+            _ => self.z || self.n != self.o,
+        }) ^ (k & 1 != 0))
+    }
+}

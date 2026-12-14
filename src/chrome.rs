@@ -44,7 +44,7 @@ impl App {
             .unwrap_or(&self.rust_path);
         let file = path.file_name().unwrap_or_default().to_string_lossy();
         s.put(1, 0, "EPOXITE", 231, None, 7);
-        s.put(10, 0, "1.0b", 247, None, 4);
+        s.put(10, 0, "1.1a", 247, None, 4);
         let mut end = w - 1;
         if w > meta.chars().count() + 40 {
             end -= meta.chars().count();

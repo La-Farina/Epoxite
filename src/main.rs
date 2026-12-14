@@ -1,6 +1,7 @@
 //! Epoxite: a small terminal-first binary inspector and editable Rust workspace.
 //! Rust standard library only. Binary recovery is experimental and conservative.
 mod binary;
+mod lift;
 mod finale_decoder;
 mod finale_revisions;
 mod finale_routes;
@@ -99,12 +100,18 @@ impl Explorer {
 }
 
 struct Options {
+    view:Option<lift::style::View>,
     inline:Option<Vec<u8>>,
     file: Option<PathBuf>,
     raw_arch: Option<String>,
     base: u64,
     output: Option<PathBuf>,
     inspect: bool,
+    app_only:bool,
+    coverage: bool,
+    function: Option<String>,
+    lift_rust: bool,
+    readable_only: bool,
     dump_rust: bool,
     dump_raw: bool,
     calls: bool,
@@ -130,16 +137,26 @@ struct Options {
     stack_map_at: Option<u64>,
 }
 fn usage() {
-    println!("Machine code: epoxite FILE.raw | --hex '89 f8 01 f0 c3' | --bits '10001001 ...'\n  Optional --raw aarch64|x86_64 and --base 0x1000. Text files use .hex or .bits.\n  Raw architecture guesses use return bytes and can be wrong.");
-    println!("Epoxite 1.0b | inspect, functions, symbols, strings, decompile FILE [-o DIR], open PATH, verify DIR, config, themes, doctor\nCtrl+P commands / ? help / Tab pane / Ctrl+O open / Ctrl+G jump");
-    println!("Epoxite 1.0b — dependency-free terminal binary inspector / Rust editor\n\n\
+    println!("Machine code: epoxite FILE.raw | --hex '89 f8 01 f0 c3' | --bits '10001001 ...'\n  Optional --raw aarch64|x86_64|x86 and --base 0x1000. Text files use .hex or .bits.\n  Raw architecture guesses use return bytes and can be wrong.");
+    println!("Epoxite 1.1a | inspect, coverage, lift, functions, symbols, strings, decompile FILE [-o DIR], open PATH, verify DIR, config, themes, doctor\nCtrl+P commands / ? help / Tab pane / Ctrl+O open / Ctrl+G jump");
+    println!("Epoxite 1.1a — dependency-free terminal binary inspector / Rust editor\n\n\
 Usage: epoxite [FILE] [OPTIONS]\n\n\
   FILE                 ELF executable, raw binary, PE/Mach-O or text file\n\
-  --raw ARCH           Treat FILE as machine code (x86_64, aarch64, x86 inspection)\n\
+  --raw ARCH           Treat FILE as machine code (x86_64, aarch64, x86)\n\
   --base ADDRESS       Raw binary load address (hex 0x... or decimal)\n\
   -o, --output DIR     Recovery Cargo project directory\n\
+  --function NAME      Prefer simple Rust for one symbol or 0xADDR\n\
+  --app-only           Exclude recognized startup and runtime helpers\n\
+  clean FILE           Concise Rust with inferred names, omitting recognized runtime\n\
+  readable FILE        Annotate addresses and infer possible switch tags\n\
+  faithful FILE        Checked machine translation, including partial paths\n\
+  MODE FILE -o PATH    Save a fresh .rs file or a grouped Cargo project\n\
+  MODE FILE --function 0xADDR  Select one root and its supported helpers\n\
+  --coverage           Show per-function results and runtime roles\n\
+  --readable-only      Omit register fallback, also works with --function or --coverage\n\
+  --lift-rust          Force register-level Rust, including with --function\n\
   --inspect            Print detected format, architecture and function count\n\
-  --dump-rust          Print readable Rust only, no TUI\n\
+  --dump-rust          Print checked Rust, including partial functions\n\
   --dump-raw           Print low-level recovery including CFG, no TUI\n\
   --calls              Show AArch64 call sites and known targets, no TUI\n\
   --audit              Whole-program function coverage, CFG evidence, no TUI\n\
@@ -177,11 +194,22 @@ fn parse_address(s: &str) -> Result<u64, String> {
 }
 fn options() -> Result<Option<Options>, String> {
     let mut args = desk::args()?.into_iter();
-    let mut opt = Options { inline:None, file: None, raw_arch: None, base: 0, output: None, inspect: false, dump_rust: false, dump_raw: false, calls: false, export: None, audit: false, graph: false, print_strings: false, entry_main: false, cfg_at: None, cfg_dot_at: None, dataflow_at: None, ssa_at: None, bench_at: None, stack_at: None, memory_ir_at: None, rust_fragments_at: None, array_ir_at: None, symbolic_arrays_at: None, provenance_at: None, bounds_at: None, loop_bounds_at: None, path_bounds_at: None, stack_map_at: None };
+    let mut opt = Options { view:None,inline:None, file: None, raw_arch: None, base: 0, output: None, inspect: false, app_only:false,coverage:false, function:None, lift_rust:false, readable_only:false, dump_rust: false, dump_raw: false, calls: false, export: None, audit: false, graph: false, print_strings: false, entry_main: false, cfg_at: None, cfg_dot_at: None, dataflow_at: None, ssa_at: None, bench_at: None, stack_at: None, memory_ir_at: None, rust_fragments_at: None, array_ir_at: None, symbolic_arrays_at: None, provenance_at: None, bounds_at: None, loop_bounds_at: None, path_bounds_at: None, stack_map_at: None };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--desk-done" => return Ok(None),
             "-h" | "--help" => { usage(); return Ok(None); }
+            "--function" => opt.function=Some(args.next().ok_or("--function requires a name or 0x address")?),
+            "--app-only" => opt.app_only=true,
+            "--clean"|"--readable"|"--faithful"=>{
+                if opt.view.is_some(){return Err("Choose one view".into())}
+                opt.view=Some(match arg.as_str(){
+                    "--clean"=>lift::style::View::Clean,"--readable"=>lift::style::View::Readable,_=>lift::style::View::Faithful
+                })
+            }
+            "--coverage" => opt.coverage = true,
+            "--readable-only" => opt.readable_only=true,
+            "--lift-rust" => opt.lift_rust = true,
             "--inspect" => opt.inspect = true,
             "--dump-rust" => opt.dump_rust = true,
             "--dump-raw" => opt.dump_raw = true,
@@ -348,7 +376,7 @@ impl App {
         let _=self.explorer.cd(path.parent().unwrap_or(Path::new(".")).to_path_buf());
         self.reload_asm()?;
         self.focus = Pane::Rust;
-        self.status = format!("Rust functions recovered  {}{}",recovered,if self.bin.as_ref().is_some_and(|b|b.truncated){" • truncated input"}else{""});
+        self.status = format!("Generated functions (including partial)  {}{}",recovered,if self.bin.as_ref().is_some_and(|b|b.truncated){" • truncated input"}else{""});
         Ok(())
     }
     fn reload_asm(&mut self) -> io::Result<()> {
@@ -938,38 +966,89 @@ fn osc52(text: &str) {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let Some(opt) = options().map_err(|e| format!("{e}\nRun epoxite --help"))? else { return Ok(()); };
+    if let Some(view)=opt.view {
+        use lift::style::{self,View};
+        if opt.coverage || opt.lift_rust || opt.readable_only || opt.dump_rust || opt.dump_raw || opt.export.is_some() || opt.inspect || opt.audit || opt.calls || opt.graph || opt.print_strings || opt.entry_main || opt.cfg_at.is_some(){
+            return Err("Choose a single output view".into())
+        }
+        let path=opt.file.as_deref().ok_or("Missing input file for this view")?;
+        let mut bin=machine::input(path,opt.raw_arch.as_deref(),opt.base,opt.inline.as_deref())?;
+        if bin.raw && bin.arch=="unknown"{return Err(machine::HINT.into())}
+        if opt.app_only || view==View::Clean {lift::filter_runtime(&mut bin)}
+        let machine=view==View::Faithful;
+        let mut report=String::new();
+        let code=if let Some(key)=&opt.function{
+            let code=lift::select_mode(&bin,key,machine,!machine)?;
+            if opt.output.as_ref().is_some_and(|p|p.extension().is_none_or(|x|x!="rs")){report=lift::recover_mode(&bin,machine,!machine)?.report}
+            code
+        }else{
+            let result=lift::recover_mode(&bin,machine,!machine)?;
+            if result.count==0{return Err("No translation in this view. Try epoxite coverage FILE.".into())}
+            report=result.report;
+            result.source
+        };
+        let rendered=style::render(&bin,code,view)?;
+        if let Some(dest)=opt.output{style::save(&bin,&dest,&rendered,&report)?;println!("Saved {}",dest.display())}
+        else{print!("{}",rendered.code)}
+        return Ok(())
+    }
+    if opt.app_only && opt.export.is_none() && !opt.coverage && !opt.readable_only && !opt.lift_rust && !opt.dump_rust && opt.function.is_none(){return Err("Use --app-only with clean, decompile or coverage".into())}
+    if opt.coverage || opt.lift_rust || opt.function.is_some() || opt.readable_only {
+        if opt.readable_only && opt.lift_rust{return Err("Choose --readable-only or --lift-rust".into())}
+        if opt.export.is_some() || opt.output.is_some() || (opt.dump_rust && !opt.readable_only && opt.function.is_none()) || opt.dump_raw || opt.inspect {
+            return Err("Use --coverage or --lift-rust separately from other output modes".into())
+        }
+        let path=opt.file.as_deref().ok_or("missing input file")?;
+        let mut bin=machine::input(path,opt.raw_arch.as_deref(),opt.base,opt.inline.as_deref())?;
+        if opt.app_only {lift::filter_runtime(&mut bin)}
+        if bin.raw && bin.arch=="unknown"{return Err(machine::HINT.into())}
+        if let Some(key)=&opt.function {
+            if opt.coverage{return Err("Use --coverage separately from --function".into())}
+            print!("{}",lift::select_mode(&bin,key,opt.lift_rust,opt.readable_only)?);
+            return Ok(())
+        }
+        let result=lift::recover_mode(&bin,opt.lift_rust,opt.readable_only)?;
+        if opt.coverage {print!("{}",result.report)}
+        else if result.count==0 && opt.readable_only {return Err("No readable translation. Try --coverage or omit --readable-only.".into())}
+        else if result.count==0 {return Err("No register translations. See --lift-rust --coverage".into())}
+        else {print!("{}",result.source)}
+        return Ok(())
+    }
     if let Some(ref directory) = opt.export {
         if opt.output.is_some() || opt.inspect || opt.dump_rust || opt.dump_raw || opt.calls || opt.audit || opt.graph || opt.print_strings || opt.entry_main || opt.cfg_at.is_some() || opt.cfg_dot_at.is_some() || (opt.dataflow_at.is_some() || opt.ssa_at.is_some() || opt.bench_at.is_some() || (opt.stack_at.is_some() || opt.memory_ir_at.is_some() || (opt.rust_fragments_at.is_some() || (opt.array_ir_at.is_some() || (opt.symbolic_arrays_at.is_some() || (opt.provenance_at.is_some() || (opt.bounds_at.is_some() || opt.loop_bounds_at.is_some() || opt.path_bounds_at.is_some() || opt.stack_map_at.is_some()))))))) {
             return Err("--export cannot be combined with other output options".into());
         }
         let path = opt.file.as_deref().ok_or("--export requires a binary")?;
-        let bin=machine::input(path,opt.raw_arch.as_deref(),opt.base,opt.inline.as_deref())?;
+        let mut bin=machine::input(path,opt.raw_arch.as_deref(),opt.base,opt.inline.as_deref())?;
+        if opt.app_only {lift::filter_runtime(&mut bin)}
         if bin.raw && bin.arch=="unknown" && (opt.export.is_some()||opt.dump_rust||opt.dump_raw){return Err(machine::HINT.into())}
         if bin.format=="Raw (guessed)"&&!opt.inspect{eprintln!("Epoxite guessed {} from return bytes. Override with --raw ARCH.",bin.arch)}
         let count = project_export::export(&bin, directory)?;
-        println!("Exported {count} readable functions into {}", directory.display());
-        println!("See analysis/functions.tsv for unsupported functions and signature uncertainty.");
+        println!("Exported {count} functions (including partial) into {}", directory.display());
+        println!("See analysis/coverage.tsv for per-function diagnostics.");
         return Ok(());
     }
     if opt.inspect || opt.dump_rust || opt.dump_raw || opt.calls || opt.audit || opt.graph || opt.print_strings || opt.entry_main || opt.cfg_at.is_some() || opt.cfg_dot_at.is_some() || (opt.dataflow_at.is_some() || opt.ssa_at.is_some() || opt.bench_at.is_some() || (opt.stack_at.is_some() || opt.memory_ir_at.is_some() || (opt.rust_fragments_at.is_some() || (opt.array_ir_at.is_some() || (opt.symbolic_arrays_at.is_some() || (opt.provenance_at.is_some() || (opt.bounds_at.is_some() || opt.loop_bounds_at.is_some() || opt.path_bounds_at.is_some() || opt.stack_map_at.is_some()))))))) {
         let path = opt.file.as_deref().ok_or("missing file")?;
-        let bin=machine::input(path,opt.raw_arch.as_deref(),opt.base,opt.inline.as_deref())?;
+        let mut bin=machine::input(path,opt.raw_arch.as_deref(),opt.base,opt.inline.as_deref())?;
+        if opt.app_only {lift::filter_runtime(&mut bin)}
         if bin.raw && bin.arch=="unknown" && (opt.export.is_some()||opt.dump_rust||opt.dump_raw){return Err(machine::HINT.into())}
         if bin.format=="Raw (guessed)"&&!opt.inspect{eprintln!("Epoxite guessed {} from return bytes. Override with --raw ARCH.",bin.arch)}
         let mut clean_dump = None;
         let mut raw_dump = None;
         if opt.inspect {
-            let (source, clean_count) = bin.generated_source();
+            let output=lift::recover(&bin,false)?;
+            let (source,clean_count)=(output.source,output.count);
             if opt.dump_rust { clean_dump = Some(source); } else { drop(source); }
             let (source, raw_count) = bin.generated_source_raw();
             if opt.dump_raw { raw_dump = Some(source); } else { drop(source); }
-            println!("file: {}\nformat: {}\narchitecture: {}\nentry: 0x{:x}\nfunctions / ranges: {}\nreadable recovered: {}\nraw recovered: {}\nread truncated: {}",
+            println!("file: {}\nformat: {}\narchitecture: {}\nentry: 0x{:x}\nfunctions / ranges: {}\nRust generated (including partial): {}\nraw recovered: {}\nread truncated: {}",
                 if opt.inline.is_some(){"<inline bytes>".to_owned()}else{path.display().to_string()}, bin.format, bin.arch, bin.entry, bin.funcs.len(), clean_count, raw_count, bin.truncated);
             for f in bin.funcs.iter().take(20) { println!("  0x{:x} {:>5} {}", f.address, f.size, f.name); }
         }
         if opt.dump_rust {
-            let code=clean_dump.unwrap_or_else(|| bin.generated_source().0);
-            if bin.raw && code.lines().all(|l|l.trim().is_empty()||l.trim().starts_with("//")){
+            let code=match clean_dump {Some(s)=>s,None=>lift::recover(&bin,false)?.source};
+            if code.lines().all(|l|l.trim().is_empty()||l.trim().starts_with("//")){
                 return Err(format!("Rust recovery failed: {}",code.trim()).into())
             }
             print!("{code}");
