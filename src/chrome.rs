@@ -1,175 +1,852 @@
-//! Terminal-native interface. Keep chrome separate from source syntax.
+//! Geometry is shared by the renderer and mouse hit testing.
 use super::*;
 
+pub const INK: u8 = 231;
+pub const FAINT: u8 = 245;
+pub const ACCENT: u8 = 121;
+pub const WARM: u8 = 221;
+pub fn range_count(n: usize) -> String {
+    if n == 1 {
+        "1 range".to_string()
+    } else {
+        format!("{n} ranges")
+    }
+}
 pub fn tail(text: &str, width: usize) -> String {
-    let n = text.chars().count();
-    if n <= width {
-        return text.to_owned();
+    let count = text.chars().count();
+    if count <= width {
+        return text.into();
     }
     if width == 0 {
         return String::new();
     }
-    format!("…{}", text.chars().skip(n - width + 1).collect::<String>())
+    format!(
+        "…{}",
+        text.chars().skip(count - width + 1).collect::<String>()
+    )
+}
+pub fn clip(s: &str, w: usize) -> String {
+    if w == 0 {
+        return String::new();
+    }
+    if s.chars().nth(w).is_none() {
+        return s.into();
+    }
+    format!("{}…", s.chars().take(w - 1).collect::<String>())
+}
+pub fn middle(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if n <= w || w < 8 {
+        return clip(s, w);
+    }
+    let end = (w / 3).clamp(4, 12);
+    format!(
+        "{}…{}",
+        s.chars().take(w - 1 - end).collect::<String>(),
+        s.chars().skip(n - end).collect::<String>()
+    )
 }
 pub fn gutter(lines: usize, width: usize, enabled: bool) -> usize {
     if !enabled || width <= 14 {
-        return 0;
+        0
+    } else {
+        lines.to_string().len().max(3) + 2
     }
-    lines.to_string().len().max(3) + 2
 }
-fn keys(s: &mut Screen, y: usize, pairs: &[(&str, &str)]) {
-    let mut x = 1;
+pub fn keys(s: &mut Screen, x: usize, y: usize, limit: usize, pairs: &[(&str, &str)]) {
+    let mut at = x;
     for &(k, label) in pairs {
         let n = k.chars().count();
         let m = label.chars().count();
-        if x + n + 1 + m >= s.width {
+        if at + n + 1 + m > x + limit {
             continue;
         }
-        s.put(x, y, k, 231, None, n);
-        s.put(x + n + 1, y, label, 249, None, m);
-        x += n + m + 4;
+        s.put(at, y, k, ACCENT, None, n);
+        s.put(at + n + 1, y, label, 247, None, m);
+        at += n + m + if limit > 90 { 4 } else { 3 };
+    }
+}
+pub fn rects(
+    w: usize,
+    h: usize,
+    focus: Pane,
+    full: Option<Pane>,
+    binary: bool,
+    left: usize,
+    right: usize,
+) -> Vec<(Pane, Rect)> {
+    if w < 30 || h < 8 {
+        return vec![];
+    }
+    let area = |x, width| Rect {
+        x,
+        y: 1,
+        w: width,
+        h: h - 3,
+    };
+    if let Some(pane) = full {
+        return vec![(pane, area(0, w))];
+    }
+    if w < 62 || h < 10 {
+        return vec![(focus, area(0, w))];
+    }
+    let gap = 0;
+    if (!binary && focus != Pane::Assembly) || (w < 90 && focus == Pane::Files) {
+        let side = (w * right / 100).clamp(20, w - 40);
+        return vec![
+            (Pane::Rust, area(0, w - side - gap)),
+            (Pane::Files, area(w - side, side)),
+        ];
+    }
+    if w < 90 {
+        return vec![
+            (Pane::Assembly, area(0, 26)),
+            (Pane::Rust, area(26, w - 26)),
+        ];
+    }
+    let side = (w * right / 100).clamp(18, w - 26 - 44 - 2 * gap);
+    let code = (w * left / 100).clamp(26, w - side - 44 - 2 * gap);
+    vec![
+        (Pane::Assembly, area(0, code)),
+        (Pane::Rust, area(code + gap, w - code - side - 2 * gap)),
+        (Pane::Files, area(w - side, side)),
+    ]
+}
+pub fn body(r: Rect) -> Rect {
+    Rect {
+        x: r.x + 1,
+        y: r.y + 2,
+        w: r.w.saturating_sub(2),
+        h: r.h.saturating_sub(2),
+    }
+}
+pub fn line_at(e: &Editor, offset: usize, fold: Option<(usize, usize)>) -> usize {
+    let n = e.scroll + offset;
+    match fold {
+        Some((a, b)) if e.scroll <= a && n > a => n + b - a,
+        _ => n,
+    }
+}
+#[derive(Default)]
+pub(super) struct Summary {
+    rows: std::collections::BTreeMap<u64, (&'static str, String, String)>,
+    counts: [usize; 4],
+}
+impl Summary {
+    pub fn parse(tsv: &str) -> Self {
+        let mut out = Self::default();
+        for row in tsv.lines() {
+            let mut fields = row.split('\t');
+            let Some(addr) = fields
+                .next()
+                .and_then(|s| s.strip_prefix("0x"))
+                .and_then(|s| u64::from_str_radix(s, 16).ok())
+            else {
+                continue;
+            };
+            let Some(kind) = fields.nth(1) else { continue };
+            let types = ["readable", "register", "partial", "skipped"];
+            let Some(k) = types.iter().position(|v| *v == kind) else {
+                continue;
+            };
+            let why = fields.next().unwrap_or("");
+            let role = fields.next().unwrap_or("");
+            out.rows.insert(addr, (types[k], why.into(), role.into()));
+            out.counts[k] += 1;
+        }
+        out
+    }
+    pub fn get(&self, addr: u64) -> (&str, &str, &str) {
+        self.rows
+            .get(&addr)
+            .map(|(k, why, role)| (*k, why.as_str(), role.as_str()))
+            .unwrap_or(("unknown", "", ""))
+    }
+    pub fn label(&self) -> String {
+        let [a, b, c, d] = self.counts;
+        if self.rows.is_empty() {
+            return "No coverage data".to_string();
+        }
+        if b + c + d == 0 {
+            return format!("All {a} readable");
+        }
+        format!("{a} readable   {b} register   {c} partial   {d} skipped")
+    }
+}
+pub fn status_color(kind: &str) -> u8 {
+    match kind {
+        "readable" => ACCENT,
+        "register" => 183,
+        "partial" => WARM,
+        "skipped" => 203,
+        _ => FAINT,
+    }
+}
+fn short_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string()
+}
+impl App {
+    fn statusline(&self, s: &mut Screen) {
+        let w = s.width;
+        let y = s.height - 2;
+        let (mode, tint) = match self.mode {
+            Mode::Write => ("INSERT", 116),
+            Mode::ConfirmDelete | Mode::ConfirmQuit => ("CONFIRM", 203),
+            Mode::Prompt(Prompt::CodeSearch | Prompt::FileSearch | Prompt::ContentSearch) => {
+                ("SEARCH", 221)
+            }
+            Mode::Prompt(_) => ("PROMPT", 183),
+            _ => ("NORMAL", ACCENT),
+        };
+        s.fill(Rect { x: 0, y, w, h: 1 }, Some(235));
+        let badge = if w >= 56 {
+            format!("  {mode}  ")
+        } else {
+            format!(" {mode} ")
+        };
+        s.put(0, y, &badge, 232, Some(tint), badge.len());
+        s.strong(0, y, badge.len());
+        let mut x = badge.len() + 1;
+        let (name, dirty, kind, position, percent) = match self.focus {
+            Pane::Rust => {
+                let ty = if self.generated_file
+                    || self.rust_path.extension().is_some_and(|p| p == "rs")
+                {
+                    "rust"
+                } else {
+                    "text"
+                };
+                let row = self.rust.row + 1;
+                let end = self.rust.lines.len().max(1);
+                (
+                    short_name(&self.rust_path),
+                    self.rust.dirty,
+                    ty,
+                    format!("{}:{}", row, self.rust.col + 1),
+                    if row == 1 {
+                        "Top".into()
+                    } else if row == end {
+                        "Bot".into()
+                    } else {
+                        format!("{}%", row * 100 / end)
+                    },
+                )
+            }
+            Pane::Assembly => {
+                let name = self
+                    .bin
+                    .as_ref()
+                    .map(|b| short_name(&b.path))
+                    .unwrap_or_else(|| "Assembly".into());
+                let kind = if self.bits && self.ui.grid {
+                    "hex"
+                } else if self.bits {
+                    "bytes"
+                } else {
+                    "asm"
+                };
+                let at = if self.bits {
+                    format!("0x{:x}", self.byte_start + self.asm.row)
+                } else {
+                    format!("{}:{}", self.asm.row + 1, self.asm.col + 1)
+                };
+                (name, self.asm.dirty, kind, at, String::new())
+            }
+            Pane::Files => (
+                short_name(&self.explorer.dir),
+                false,
+                "files",
+                format!(
+                    "{}/{}",
+                    (self.explorer.selected + 1).min(self.explorer.items.len()),
+                    self.explorer.items.len()
+                ),
+                String::new(),
+            ),
+        };
+        let pos = format!(" {position} ");
+        let mut right = w - pos.len().min(w.saturating_sub(x + 7));
+        s.put(right, y, &pos, 232, Some(tint), w - right);
+        s.strong(right, y, w - right);
+        if w >= 50 && !percent.is_empty() {
+            let pct = format!("  {percent}  ");
+            right -= pct.len();
+            s.put(right, y, &pct, INK, Some(237), pct.len())
+        }
+        if self.bin.as_ref().is_some_and(|b| b.truncated) {
+            let t = if right >= x + 18 {
+                " TRUNCATED "
+            } else {
+                " ! "
+            };
+            right = right.saturating_sub(t.len());
+            s.put(right, y, t, 232, Some(203), t.len());
+        }
+        let mut add = |value: &str, fg: u8| {
+            let len = value.chars().count();
+            if right >= x + len + 20 && !value.is_empty() {
+                right -= len + 3;
+                s.put(right + 1, y, value, fg, Some(235), len)
+            }
+        };
+        add(kind, if kind == "rust" { 180 } else { 116 });
+        if let Some(b) = &self.bin {
+            if w >= 70 {
+                add(&b.arch, 250);
+                add(&b.format, 250)
+            }
+        } else if self.focus == Pane::Rust {
+            add("utf-8", 250)
+        }
+
+        if !self.ui.tabs.is_empty() {
+            add(&format!("{} tabs", self.ui.tabs.len() + 1), 147)
+        }
+        let changed = if dirty { " [+]" } else { "" };
+        let space = right.saturating_sub(x + changed.len() + 1);
+        let file = middle(&name, space);
+        let len = file.chars().count();
+        s.put(x, y, &file, INK, Some(235), len);
+        x += len;
+        s.put(x, y, changed, WARM, Some(235), changed.len());
+        x += changed.len();
+        if self.focus == Pane::Rust && self.ui.marks.contains(&self.rust.row) && x + 4 < right {
+            s.put(x + 1, y, "◆", WARM, Some(235), 1);
+            x += 2;
+        }
+        if self.full.is_some() && x + 13 < right {
+            s.put(x + 2, y, "[full]", 147, Some(235), 6);
+        }
+    }
+    fn footer(&self, s: &mut Screen) {
+        let (w, y) = (s.width, s.height - 1);
+        let room = w - 2;
+        self.statusline(s);
+        if self.mode == Mode::ConfirmQuit || self.mode == Mode::ConfirmDelete {
+            let delete = self.mode == Mode::ConfirmDelete;
+            let message = if delete {
+                let path = self
+                    .deletion
+                    .as_ref()
+                    .map(|d| d.path.display().to_string())
+                    .unwrap_or_default();
+                format!("Delete forever?  {}", tail(&path, w.saturating_sub(44)))
+            } else if self.rust.dirty || self.asm.dirty {
+                "Quit with unsaved changes?".into()
+            } else {
+                "Quit Epoxite?".into()
+            };
+            let hints = if delete {
+                "y delete  Esc cancel"
+            } else if w < 78 {
+                "s save  d drop  Esc back"
+            } else {
+                "s save & quit    d discard    Esc cancel"
+            };
+            if w < 56 {
+                let question = if delete { "Delete?" } else { "Quit?" };
+                s.put(1, y, question, if delete { 203 } else { WARM }, None, 7);
+                s.put(
+                    9,
+                    y,
+                    if delete {
+                        "y Yes  Esc No"
+                    } else {
+                        "s Save d Drop Esc No"
+                    },
+                    INK,
+                    None,
+                    w - 9,
+                );
+            } else {
+                let n = room.saturating_sub(hints.len() + 2);
+                s.put(
+                    1,
+                    y,
+                    &clip(&message, n),
+                    if delete { 203 } else { WARM },
+                    None,
+                    n,
+                );
+                s.put(w - hints.len() - 1, y, hints, 252, None, hints.len());
+            }
+            return;
+        }
+        if self.mode == Mode::Prompt(Prompt::CodeSearch) && self.focus == Pane::Rust {
+            self.find_bar(s);
+            return;
+        }
+        if let Mode::Prompt(p) = self.mode {
+            let label = match p {
+                Prompt::CodeSearch => "/",
+                Prompt::FileSearch => "File filter /",
+                Prompt::ContentSearch => "Find in files /",
+                Prompt::NewFile => "New file",
+                Prompt::NewFolder => "New folder",
+            };
+            let n = room.saturating_sub(label.len() + 1);
+            s.put(1, y, label, ACCENT, None, room);
+            s.put(
+                2 + label.len(),
+                y,
+                &format!("{}▏", tail(&self.prompt, n.saturating_sub(1))),
+                INK,
+                None,
+                n,
+            );
+            return;
+        }
+        let write = self.mode == Mode::Write;
+        let mut end = w - 1;
+        let hints = if write {
+            "Esc  Normal"
+        } else if self.ui.search.active() && self.focus == Pane::Rust {
+            "n/N  Next/prev   Esc  Clear"
+        } else if self.full.is_some() {
+            "Esc  Restore"
+        } else if self.focus == Pane::Files {
+            "Enter  Open    /  Filter"
+        } else if w >= 88 {
+            "Ctrl+P  Commands    ?  Help"
+        } else {
+            "?  Help"
+        };
+        let info = if write {
+            "-- INSERT --"
+        } else if self.status.is_empty() {
+            " "
+        } else {
+            self.status.as_str()
+        };
+        let warning = info.contains("failed")
+            || info.contains("error")
+            || info.contains("No match")
+            || info.contains("not found")
+            || info.contains("Save ");
+        if w > hints.len() + 23 && (!warning || info.chars().count() + hints.len() + 5 < w) {
+            end -= hints.len();
+            s.put(end, y, hints, 247, None, hints.len());
+            end -= 3;
+        }
+        let room = end.saturating_sub(1);
+        if self.bin.is_some()
+            && !write
+            && !self.ui.stats.rows.is_empty()
+            && info == self.ui.stats.label()
+            && !info.starts_with("All ")
+        {
+            let mut at = 1;
+            for (&n, label) in self
+                .ui
+                .stats
+                .counts
+                .iter()
+                .zip(["readable", "register", "partial", "skipped"])
+            {
+                if n == 0 {
+                    continue;
+                }
+                let text = format!("{n} {label}");
+                if at + text.len() > end {
+                    if at < end {
+                        s.put(at, y, "…", FAINT, None, 1)
+                    }
+                    break;
+                }
+                s.put(
+                    at,
+                    y,
+                    &n.to_string(),
+                    status_color(label),
+                    None,
+                    n.to_string().len(),
+                );
+                s.put(
+                    at + n.to_string().len() + 1,
+                    y,
+                    label,
+                    247,
+                    None,
+                    label.len(),
+                );
+                at += text.len() + 3;
+            }
+        } else {
+            s.put(
+                1,
+                y,
+                &clip(info, room),
+                if warning {
+                    203
+                } else if write {
+                    116
+                } else {
+                    249
+                },
+                None,
+                room,
+            )
+        }
+    }
+}
+pub(crate) fn panel(s: &mut Screen, r: Rect, active: bool, caption: &str, tag: &str, tag_fg: u8) {
+    let top = r.y.saturating_sub(1);
+    let p = r.x + 2;
+    let room = r.w.saturating_sub(4);
+    let len = caption.chars().count().min(room);
+    let color = if active { ACCENT } else { 250 };
+    let text = middle(caption, room);
+    s.put(p, top, &text, color, None, len);
+    s.strong(p, top, len);
+    if room > len + 4 && !tag.is_empty() {
+        let label = middle(tag, room - len - 2);
+        let width = label.chars().count();
+        let start = p + room - width;
+        s.put(start, top, &label, tag_fg, None, width);
+    }
+    s.put(r.x, r.y, &"─".repeat(r.w), INK, None, r.w);
+    if active {
+        s.put(r.x + 1, r.y, &"━".repeat(len + 2), ACCENT, None, r.w - 2);
     }
 }
 impl App {
-    pub(super) fn banner(&self, s: &mut Screen) {
-        let w = s.width;
-        let meta = match self.bin.as_ref() {
-            Some(b) => format!("{}  ·  {}", b.format, b.arch),
-            None => "Text editor".to_owned(),
-        };
-        let path = self
-            .bin
-            .as_ref()
-            .map(|b| &b.path)
-            .unwrap_or(&self.rust_path);
-        let file = path.file_name().unwrap_or_default().to_string_lossy();
-        s.put(1, 0, "EPOXITE", 231, None, 7);
-        s.put(10, 0, "1.1a", 247, None, 4);
-        let mut end = w - 1;
-        if w > meta.chars().count() + 40 {
-            end -= meta.chars().count();
-            s.put(end, 0, &meta, 250, None, w - end);
-            end -= 3;
-        }
-        let room = end.saturating_sub(16);
-        s.put(16, 0, &tail(&file, room), 231, None, room);
+    pub(super) fn panes(&self, w: usize, h: usize) -> Vec<(Pane, Rect)> {
+        rects(
+            w,
+            h,
+            self.focus,
+            self.full,
+            self.bin.is_some(),
+            self.ui.left,
+            self.ui.right,
+        )
     }
-    pub(super) fn footer(&self, s: &mut Screen, mode: &str) {
-        let w = s.width;
-        let y = s.height - 3;
-        let mark = if self.rust.dirty || self.asm.dirty {
-            "  *"
-        } else {
-            ""
-        };
-        let pane = if self.bits && self.focus == Pane::Assembly {
-            "BINARY"
-        } else {
-            self.focus.name()
-        };
-        let title = format!("{mode}  {pane}{mark}");
-        s.put(
-            1,
-            y,
-            &title,
-            if self.mode == Mode::Write { 221 } else { 231 },
-            None,
-            w - 2,
-        );
-        let pos = match self.focus {
-            Pane::Rust => format!(
-                "{}Ln {}  Col {}  ·  {}%",
-                if self.ui.marks.contains(&self.rust.row) {
-                    "◆  "
+    fn separators(&self, s: &mut Screen) {
+        let panes = self.panes(s.width, s.height);
+        for (pane, r) in panes.into_iter().skip(1) {
+            let x = r.x;
+            let secondary = (pane == Pane::Files)
+                .then(|| self.files_area(r).y)
+                .filter(|&y| y != r.y);
+            for y in 0..s.height - 2 {
+                let c = if y == r.y {
+                    "┼"
+                } else if Some(y) == secondary {
+                    "├"
                 } else {
-                    ""
-                },
-                self.rust.row + 1,
-                self.rust.col + 1,
-                (self.rust.row + 1) * 100 / self.rust.lines.len().max(1)
-            ),
-            Pane::Assembly if self.bits => {
-                format!("Offset 0x{:08x}", self.byte_start + self.asm.row)
+                    "│"
+                };
+                s.put(x, y, c, INK, None, 1)
             }
-            Pane::Assembly => format!("Ln {}  Col {}", self.asm.row + 1, self.asm.col + 1),
-            Pane::Files => format!(
-                "{} / {}",
-                (self.explorer.selected + 1).min(self.explorer.items.len()),
-                self.explorer.items.len()
-            ),
+        }
+    }
+    pub(super) fn canvas(&mut self, w: usize, h: usize) -> Screen {
+        let mut s = Screen::new(w, h);
+        if w < 30 || h < 8 {
+            s.put(0, 0, "Resize to 30 × 8", INK, None, w);
+            s.put(0, 1, "or larger", INK, None, w);
+            return s;
+        }
+        if self.ui.title == "Functions" && self.bin.is_some() {
+            self.draw_browser(&mut s);
+            s.theme(&self.ui.theme, self.ui.accent);
+            return s;
+        }
+        if self.ui.title != "Welcome"
+            && !self.ui.from_home
+            && (self.ui.title.is_empty() || (w >= 106 && h >= 27))
+        {
+            for (p, r) in self.panes(w, h) {
+                self.draw_pane(&mut s, p, r)
+            }
+            self.separators(&mut s);
+            self.footer(&mut s);
+        }
+        if !self.ui.title.is_empty() {
+            s.dim();
+            self.overlay(&mut s, w, h)
+        }
+        s.theme(&self.ui.theme, self.ui.accent);
+        s
+    }
+    pub(super) fn draw(&mut self, renderer: &mut Renderer) -> io::Result<()> {
+        let (w, h) = term::dimensions();
+        renderer.draw(self.canvas(w, h))
+    }
+    fn draw_pane(&mut self, s: &mut Screen, pane: Pane, r: Rect) {
+        let r = if pane == Pane::Files {
+            if let Some(o) = self.outline(r) {
+                self.draw_outline(s, o)
+            }
+            self.files_area(r)
+        } else {
+            r
         };
-        let n = pos.chars().count();
-        if w > n + title.len() + 4 {
-            s.put(w - n - 1, y, &pos, 252, None, n)
-        }
-        if self.mode == Mode::Normal {
-            let tabs = format!("{} tabs", self.ui.tabs.len() + 1);
-            if w >= 72 && self.ui.tabs.len() > 0 {
-                s.put(title.len() + 4, y, &tabs, 247, None, tabs.len())
+        let active = pane == self.focus;
+        let rect = body(r);
+        let (x, y, w) = (r.x + 2, r.y + 1, r.w - 4);
+        let f = self.bin.as_ref().and_then(|b| b.funcs.get(self.func_index));
+        match pane {
+            Pane::Assembly => {
+                let counter = self
+                    .bin
+                    .as_ref()
+                    .map(|b| {
+                        let file = short_name(&b.path);
+                        let count = b.funcs.len();
+                        let i = (self.func_index + 1).min(count);
+                        let pos = format!("{i}/{count}");
+                        let dirty = if self.asm.dirty { "[+] " } else { "" };
+                        if w >= pos.len() + dirty.len() + 21 {
+                            format!("{file}   {dirty}{pos}")
+                        } else {
+                            format!("{dirty}{pos}")
+                        }
+                    })
+                    .unwrap_or_default();
+                panel(
+                    s,
+                    r,
+                    active,
+                    if self.bits && self.ui.grid {
+                        "1 Hex"
+                    } else if self.bits {
+                        "1 Binary"
+                    } else {
+                        "1 ASM"
+                    },
+                    &counter,
+                    if self.asm.dirty { WARM } else { 249 },
+                );
+                if self.bits && self.ui.grid {
+                    self.draw_grid(s, r);
+                    return;
+                }
+                if self.bits {
+                    s.put(x, y, "Offset    Bits     Hex", FAINT, None, w);
+                    if w >= 30 {
+                        s.put(x + 25, y, "ASCII", FAINT, None, w - 25);
+                    }
+                } else if let Some(f) = f {
+                    s.put(
+                        x,
+                        y,
+                        &clip(&format!("{}   0x{:x}", f.name, f.address), w),
+                        WARM,
+                        None,
+                        w,
+                    );
+                } else {
+                    s.put(x, y, "No binary loaded", FAINT, None, w);
+                    s.put(x, y + 2, "Ctrl+O  Open file", ACCENT, None, w);
+                    return;
+                }
+                rows::draw_editor(
+                    s,
+                    &mut self.asm,
+                    rect,
+                    active,
+                    self.mode == Mode::Write,
+                    false,
+                    self.bits,
+                    None,
+                    &[],
+                    false,
+                );
             }
-        }
-        s.put(
-            1,
-            y + 1,
-            &self.status,
-            if self.status.contains("failed") {
-                203
-            } else {
-                250
-            },
-            None,
-            w - 2,
-        );
-        if self.mode == Mode::Normal {
-            let common = [
-                ("Ctrl+P", "commands"),
-                ("Tab", "pane"),
-                ("s", "save"),
-                ("q", "quit"),
-            ];
-            let specific: &[(&str, &str)] = match self.focus {
-                Pane::Rust => &[
-                    ("w", "edit"),
-                    ("/", "find"),
-                    ("b", "mark"),
-                    ("?", "help"),
-                    ("Ctrl+G", "line"),
-                ],
-                Pane::Files => &[
-                    ("Enter", "open"),
-                    ("/", "filter"),
-                    ("?", "contents"),
-                    ("n", "new"),
-                    ("t", "trash"),
-                ],
-                Pane::Assembly if self.bits => &[
-                    ("v", "assembly"),
-                    ("h/l", "function"),
-                    ("Enter", "Rust"),
-                    ("Home", "start"),
-                ],
-                Pane::Assembly => &[
-                    ("v", "bytes"),
-                    ("h/l", "function"),
-                    ("Enter", "Rust"),
-                    ("w", "notes"),
-                ],
-            };
-            let mut list = vec![common[0], specific[0], common[2], common[3], common[1]];
-            list.extend_from_slice(&specific[1..]);
-            keys(s, y + 2, &list);
-        }
-        if self.mode == Mode::Write {
-            keys(
-                s,
-                y + 2,
-                &[
-                    ("Esc", "normal"),
-                    ("Enter", "newline"),
-                    ("Ctrl+Z", "undo"),
-                    ("Ctrl+Y", "redo"),
-                ],
-            )
+            Pane::Rust => {
+                let file = self
+                    .rust_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                let dirty = if self.rust.dirty { " [+]" } else { "" };
+                let title = if self.generated_file
+                    || self.rust_path.extension().is_some_and(|v| v == "rs")
+                {
+                    "2 Rust"
+                } else {
+                    "2 Text"
+                };
+                let size = r.w.saturating_sub(title.len() + 10 + dirty.len());
+                panel(
+                    s,
+                    r,
+                    active,
+                    title,
+                    &format!("{}{dirty}", middle(&file, size)),
+                    if self.rust.dirty { WARM } else { 249 },
+                );
+                if let Some(f) = f.filter(|_| self.generated_file) {
+                    let (kind, _, _) = self.ui.stats.get(f.address);
+                    let suffix = if w > kind.len() + 19 {
+                        format!("0x{:x}   {}", f.address, kind)
+                    } else {
+                        kind.into()
+                    };
+                    let n = suffix.len().min(w);
+                    s.put(x + w - n, y, &suffix, FAINT, None, n);
+                    if kind.len() <= w {
+                        s.put(
+                            x + w - kind.len(),
+                            y,
+                            kind,
+                            status_color(kind),
+                            None,
+                            kind.len(),
+                        )
+                    }
+                    let space = w.saturating_sub(n + 2);
+                    let label = if kind == "skipped" {
+                        "No match · editor unchanged".into()
+                    } else if let Some(label) = self.ui.aliases.get(&f.address) {
+                        format!("~{label}")
+                    } else {
+                        f.name.clone()
+                    };
+                    s.put(
+                        x,
+                        y,
+                        &middle(&label, space),
+                        if kind == "skipped" { 203 } else { 147 },
+                        None,
+                        space,
+                    )
+                } else {
+                    let path = self
+                        .rust_path
+                        .parent()
+                        .unwrap_or(Path::new("."))
+                        .display()
+                        .to_string();
+                    s.put(x, y, &tail(&path, w), FAINT, None, w);
+                }
+                self.ui.rust_rows = rows::draw_editor(
+                    s,
+                    &mut self.rust,
+                    rect,
+                    active,
+                    self.mode == Mode::Write,
+                    true,
+                    self.ui.numbers,
+                    self.ui.fold,
+                    &self.ui.marks,
+                    self.ui.wrap,
+                );
+                self.highlight_find(s, rect);
+            }
+            Pane::Files => {
+                let title = match self.explorer.view {
+                    ExplorerView::Directory => "3 Files",
+                    ExplorerView::Trash => "3 Trash",
+                    ExplorerView::Contents => "3 Results",
+                };
+                let e = &mut self.explorer;
+                panel(s, r, active, title, "", INK);
+                let path = if e.view == ExplorerView::Trash {
+                    "Trash".into()
+                } else if e.view == ExplorerView::Directory && !e.filter.is_empty() {
+                    format!("/ {}", e.filter)
+                } else {
+                    e.dir
+                        .file_name()
+                        .map(|v| format!("{}/", v.to_string_lossy()))
+                        .unwrap_or_else(|| "/".into())
+                };
+                s.put(x, y, &middle(&path, w), 111, None, w);
+                let usable = rect.h;
+                e.scroll = e
+                    .scroll
+                    .min(e.selected)
+                    .min(e.items.len().saturating_sub(usable));
+                if e.selected >= e.scroll + usable {
+                    e.scroll = e.selected + 1 - usable
+                }
+                if e.items.is_empty() {
+                    s.put(x, y + 1, "No entries", FAINT, None, w);
+                }
+                for (offset, item) in e.items.iter().skip(e.scroll).take(usable).enumerate() {
+                    let picked = active && e.selected == e.scroll + offset;
+                    let current = self.bin.as_ref().is_some_and(|b| b.path == item.path)
+                        || item.path == self.rust_path;
+                    let marker = if picked {
+                        "›"
+                    } else if current {
+                        "●"
+                    } else if item.name == ".." {
+                        "↑"
+                    } else if item.is_dir {
+                        "▸"
+                    } else {
+                        " "
+                    };
+                    let fg = if picked {
+                        ACCENT
+                    } else if current {
+                        INK
+                    } else if item.is_dir {
+                        111
+                    } else {
+                        252
+                    };
+                    let text = if item.name == ".." {
+                        "../".into()
+                    } else if item.is_dir {
+                        format!("{}/", item.name)
+                    } else {
+                        item.name.clone()
+                    };
+                    let py = rect.y + offset;
+                    if picked || current || item.is_dir || item.name == ".." {
+                        s.put(
+                            rect.x + 1,
+                            py,
+                            marker,
+                            if picked || current { ACCENT } else { fg },
+                            None,
+                            1,
+                        );
+                    } else {
+                        s.put(
+                            rect.x + 1,
+                            py,
+                            if e.scroll + offset + 1 >= e.items.len() {
+                                "└"
+                            } else {
+                                "│"
+                            },
+                            242,
+                            None,
+                            1,
+                        )
+                    }
+                    let file_color = if picked {
+                        ACCENT
+                    } else if current {
+                        INK
+                    } else if item.is_dir {
+                        111
+                    } else if item.name.ends_with(".rs") {
+                        215
+                    } else {
+                        250
+                    };
+                    s.put(
+                        rect.x + 3,
+                        py,
+                        &middle(&text, w - 1),
+                        file_color,
+                        None,
+                        w - 1,
+                    );
+                    if current || picked {
+                        s.strong(rect.x + 3, py, w - 1)
+                    }
+                }
+            }
         }
     }
 }
@@ -187,4 +864,85 @@ mod tests {
         assert_eq!(gutter(300, 45, true), 5);
         assert_eq!(gutter(300, 45, false), 0)
     }
+}
+
+#[cfg(test)]
+mod interface_tests {
+    use super::*;
+    #[test]
+    fn coverage_counts_are_independent_of_the_total() {
+        let report=Summary::parse("# 4 generated\naddress\tname\tstatus\tdetails\trole\n0x123\tf\treadable\t\tmain\n0x18\tt\tpartial\tcall\tunknown\n0x2\ts\tskipped\tbounds\tunknown");
+        assert_eq!(report.get(0x18), ("partial", "call", "unknown"));
+        assert_eq!(report.get(0x123).0, "readable");
+        assert_eq!(
+            report.label(),
+            "1 readable   0 register   1 partial   1 skipped"
+        );
+        assert_eq!(report.get(0).0, "unknown");
+    }
+    #[test]
+    fn responsive_panes_fit_with_unusual_width_settings() {
+        for w in 30..260 {
+            for (l, r) in [(12, 10), (30, 20), (45, 35)] {
+                for focus in [Pane::Assembly, Pane::Rust, Pane::Files] {
+                    for binary in [true, false] {
+                        let layout = rects(w, 23, focus, None, binary, l, r);
+                        assert!(layout.iter().any(|(p, _)| *p == focus));
+                        let mut last = 0;
+                        for (p, r) in layout {
+                            assert!(r.x >= last);
+                            assert!(r.w >= if p == Pane::Assembly { 26 } else { 18 });
+                            last = r.x + r.w;
+                            assert!(last <= w && r.y + r.h <= 21);
+                        }
+                        assert_eq!(last, w);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn names_retain_extensions_and_small_widths_fit() {
+        assert_eq!(middle("extension-example.rs", 10), "exten…e.rs");
+        for width in 0..28 {
+            assert!(middle("entry-λ-α-β-file.rs", width).chars().count() <= width);
+        }
+    }
+}
+
+// Seven rows of half blocks keep the start screen independent of icon fonts.
+pub(crate) fn masthead(s: &mut Screen, y: usize, version: &str) {
+    let name = format!("EPOXITE  {version}");
+    if s.width < 54 || y < 6 {
+        let at = s.width.saturating_sub(name.len()) / 2;
+        s.put(at, y, &name, ACCENT, None, name.len());
+        s.strong(at, y, 7);
+        return;
+    }
+    let glyphs: [[u8; 7]; 7] = [
+        [31, 16, 16, 30, 16, 16, 31],
+        [30, 17, 17, 30, 16, 16, 16],
+        [14, 17, 17, 17, 17, 17, 14],
+        [17, 17, 10, 4, 10, 17, 17],
+        [31, 4, 4, 4, 4, 4, 31],
+        [31, 4, 4, 4, 4, 4, 4],
+        [31, 16, 16, 30, 16, 16, 31],
+    ];
+    let x = (s.width - 47) / 2;
+    for (n, rows) in glyphs.iter().enumerate() {
+        let color = [183, 183, 147, 147, 111, 117, 116][n];
+        for i in 0..4 {
+            let glyph: String = (0..5)
+                .rev()
+                .map(|b| {
+                    let top = (rows[i * 2] >> b) & 1;
+                    let low = (rows.get(i * 2 + 1).copied().unwrap_or(0) >> b) & 1;
+                    [' ', '▀', '▄', '█'][(top + 2 * low) as usize]
+                })
+                .collect();
+            s.put(x + n * 7, y - 6 + i, &glyph, color, None, 5)
+        }
+    }
+    let sub = format!("Binary to Rust   /   v{version}");
+    s.put((s.width - sub.len()) / 2, y - 1, &sub, 247, None, sub.len());
 }

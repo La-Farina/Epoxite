@@ -29,11 +29,17 @@ unsafe extern "C" {
 pub fn dimensions() -> (usize, usize) {
     let mut sz = Winsize { row: 0, col: 0, xpixel: 0, ypixel: 0 };
     let ok = unsafe { ioctl(1, TIOCGWINSZ, &mut sz) } == 0;
-    if ok && sz.row >= 8 && sz.col >= 30 { (sz.col as usize, sz.row as usize) }
+    if ok && sz.row > 0 && sz.col > 0 { (usize::from(sz.col).min(4096), usize::from(sz.row).min(1024)) }
     else { (100, 30) }
 }
 
+// Escape may be immediately followed by another shortcut. Only consume
+// recognized terminal sequence prefixes, and queue any ordinary byte.
+thread_local! {
+    static LOOKAHEAD: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
 fn next_byte() -> io::Result<u8> {
+    if let Some(b) = LOOKAHEAD.take() { return Ok(b); }
     let mut buf = [0u8; 1];
     // poll(2) must see every pending byte, including the rest of a mouse event.
     // SAFETY: buf has room for exactly one byte.
@@ -47,6 +53,20 @@ fn available(timeout_ms: i32) -> bool {
     unsafe { poll(&mut fds, 1, timeout_ms) > 0 && fds.revents & 0x001 != 0 }
 }
 
+// Block on input and check size on timeout. Idle frames do not get redrawn.
+pub fn next_event(size:(usize,usize))->io::Result<Option<Key>>{
+    if LOOKAHEAD.get().is_some() { return key().map(Some); }
+    loop{
+        let mut fds=Pollfd{fd:0,events:1,revents:0};
+        let n=unsafe { poll(&mut fds,1,200) };
+        if n<0 {
+            let err=io::Error::last_os_error();
+            if err.kind()!=io::ErrorKind::Interrupted {return Err(err)}
+        }
+        if n>0 {return key().map(Some)}
+        if dimensions()!=size{return Ok(None)}
+    }
+}
 pub fn key() -> io::Result<Key> {
     let b = next_byte()?;
     Ok(match b {
@@ -78,7 +98,7 @@ pub fn key() -> io::Result<Key> {
                     b"5~" => Key::PageUp, b"6~" => Key::PageDown,
                     _ => Key::Escape,
                 }
-            } else { Key::Escape }
+            } else { LOOKAHEAD.set(Some(intro)); Key::Escape }
         }
         b'\t' => Key::Ch('\t'),
         1..=26 => Key::Ctrl((96+b) as char),
@@ -119,7 +139,7 @@ impl Drop for Terminal {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Cell { c: char, fg: u8, bg: Option<u8> }
+struct Cell { c: char, fg: u8, bg: Option<u8>, attr:u8 }
 
 pub struct Screen {
     pub width: usize,
@@ -131,7 +151,7 @@ pub struct Rect { pub x: usize, pub y: usize, pub w: usize, pub h: usize }
 
 impl Screen {
     pub fn new(width: usize, height: usize) -> Self {
-        Self { width, height, cells: vec![Cell { c: ' ', fg: 252, bg: None }; width.saturating_mul(height)] }
+        Self { width, height, cells: vec![Cell { c: ' ', fg: 252, bg: None, attr:0 }; width.saturating_mul(height)] }
     }
     fn set(&mut self, x: usize, y: usize, cell: Cell) {
         if x < self.width && y < self.height {
@@ -141,14 +161,14 @@ impl Screen {
     pub fn fill(&mut self, rect: Rect, bg: Option<u8>) {
         for y in rect.y..rect.y.saturating_add(rect.h).min(self.height) {
             for x in rect.x..rect.x.saturating_add(rect.w).min(self.width) {
-                self.set(x, y, Cell { c: ' ', fg: 252, bg });
+                self.set(x, y, Cell { c: ' ', fg: 252, bg, attr:0 });
             }
         }
     }
     pub fn put(&mut self, x: usize, y: usize, text: &str, fg: u8, bg: Option<u8>, limit: usize) {
         for (i, c) in text.chars().take(limit).enumerate() {
             let c = if c == '\t' { ' ' } else if c.is_control() { '?' } else { c };
-            self.set(x + i, y, Cell { c, fg, bg });
+            self.set(x + i, y, Cell { c, fg, bg, attr:0 });
         }
     }
     pub fn highlight(&mut self, x: usize, y: usize, fg: u8, bg: u8) {
@@ -158,6 +178,13 @@ impl Screen {
             self.cells[idx].bg = Some(bg);
         }
     }
+    fn attr(&mut self, x:usize, y:usize, n:usize, style:u8) {
+        if y>=self.height || x>=self.width {return}
+        let a=y*self.width+x;
+        for cell in &mut self.cells[a..a+n.min(self.width-x)]{cell.attr=style}
+    }
+    pub fn strong(&mut self, x:usize, y:usize, n:usize){self.attr(x,y,n,1)}
+    pub fn italic(&mut self, x:usize, y:usize, n:usize){self.attr(x,y,n,2)}
     pub fn frame(&mut self, rect: Rect, title: &str, focused: bool) {
         if rect.w < 3 || rect.h < 3 { return; }
         let (tl,tr,bl,br,h,v)=if focused{("┏","┓","┗","┛","━","┃")}else{("╭","╮","╰","╯","─","│")};
@@ -179,29 +206,67 @@ impl Screen {
         let text:String=title.chars().take(limit.saturating_sub(2)).collect();
         self.put(rect.x+2,rect.y,&format!(" {text} "),231,None,limit);
     }
+    pub fn dim(&mut self){
+        for c in &mut self.cells {
+            c.bg=None; c.attr=0;
+            if !"─│╭╮╰╯━┃┏┓┗┛".contains(c.c){c.fg=242}
+        }
+    }
     pub fn theme(&mut self, theme:&str, accent:u8){
         for c in &mut self.cells {
+            if c.bg==Some(121) {
+                // Inverted mode labels need contrast even with a custom accent.
+                c.bg=Some(if theme=="paper" {24} else {accent});
+                c.fg=if theme=="paper" || matches!(accent,0..=6|16..=31|52..=61|88..=96|232..=242){231}else{232};
+                continue;
+            }
             if c.bg.is_some(){continue}
             // Midnight is the old default. Its palette now uses the terminal background.
             if theme=="paper" {
                 c.bg=Some(255);
-                c.fg=match c.fg {121=>23,180|221=>130,108|151=>28,110|111|109=>25,203=>124,242|244|247=>241,_=>234};
+                c.fg=match c.fg {121|117|116=>24,180|221=>130,108|151=>28,110|111|109=>25,181|183=>90,203=>124,242|243|244|245|246|247=>241,_=>234};
             }else{
                 if c.fg==121 {c.fg=accent}
-                else if c.fg==108 {c.fg=if theme=="midnight"{109}else{247}}
+                else if c.fg==108 && theme=="midnight" {c.fg=109}
                 else if c.fg==181 && theme=="terminal"{c.fg=183}
             }
         }
     }
-    fn ansi_row(cells: &[Cell], line: &mut String) {
+    #[cfg(test)]
+    pub(crate) fn row_text(&self, y:usize)->String {
+        self.cells[y*self.width..(y+1)*self.width].iter().map(|c|c.c).collect()
+    }
+    #[cfg(test)]
+    fn ansi_row(cells:&[Cell], line:&mut String){ Self::paint_row(cells,line,false) }
+    fn paint_row(cells: &[Cell], line: &mut String, rgb:bool) {
         use std::fmt::Write as _;
         let mut style = None;
+        let mut attr=0;
         for c in cells {
+            if attr!=c.attr {
+                if attr&1 != c.attr&1 {line.push_str(if c.attr&1!=0 {"\x1b[1m"}else{"\x1b[22m"})}
+                if attr&2 != c.attr&2 {line.push_str(if c.attr&2!=0 {"\x1b[3m"}else{"\x1b[23m"})}
+                attr=c.attr;
+            }
             if style != Some((c.fg, c.bg)) {
-                match c.bg {
-                    Some(bg) => write!(line, "\x1b[38;5;{};48;5;{}m", c.fg, bg),
-                    None => write!(line, "\x1b[38;5;{};49m", c.fg),
-                }.expect("writing to a String");
+                if rgb {
+                    fn channel(line:&mut String,layer:u8,index:u8){
+                        if let Some(hex)=palette(index){
+                            let (r,g,b)=(hex>>16,(hex>>8)&255,hex&255);
+                            write!(line,"{layer};2;{r};{g};{b}").unwrap();
+                        } else {write!(line,"{layer};5;{index}").unwrap();}
+                    }
+                    line.push_str("\x1b[");
+                    channel(line,38,c.fg);
+                    line.push(';');
+                    if let Some(bg)=c.bg{channel(line,48,bg)}else{line.push_str("49")}
+                    line.push('m')
+                }else{
+                    match c.bg {
+                        Some(bg) => write!(line, "\x1b[38;5;{};48;5;{}m", c.fg, bg),
+                        None => write!(line, "\x1b[38;5;{};49m", c.fg),
+                    }.expect("writing to a String");
+                }
                 style = Some((c.fg, c.bg));
             }
             line.push(c.c);
@@ -210,14 +275,31 @@ impl Screen {
     }
 }
 
+// One palette for source text, the picker and the mode line. The underlying
+// terminal canvas stays on ANSI 49. Other terminals use the 256-colour indices.
+fn palette(i:u8)->Option<u32>{
+    Some(match i{
+        231=>0xf2f4ff, 232=>0x101521, 235=>0x1c2438, 237=>0x29354d,
+        242=>0x465269, 243=>0x586884, 244=>0x697b99, 245=>0x7889a7,
+        246=>0x8795b2,247=>0x94a2bc,249=>0xa2b0cd,250=>0xb3bed6,
+        252=>0xc2cce2,253=>0xd5dcf2,108=>0x8997af,109=>0x85a4ba,
+        110=>0x80b6d9,111=>0x88adff,117=>0x91caff,116=>0x7ad5ca,
+        140=>0xad91e6,147=>0xabb9ff,153=>0xa6c8ff,151=>0xb4db92,
+        180=>0xffab7b,181|183=>0xc79afa,203=>0xff828f,221=>0xf4c678,
+        215=>0xf1a58b, 218=>0xf5ace4, _=>return None,
+    })
+}
 pub struct Renderer {
+    rgb:bool,
     before: Vec<Cell>,
     size: (usize, usize),
     output: String,
 }
 impl Renderer {
     pub fn new() -> Self {
-        Self { before: Vec::new(), size: (0, 0), output: String::new() }
+        let rgb=std::env::var("COLORTERM").is_ok_and(|v|matches!(v.as_str(),"truecolor"|"24bit"))
+            || std::env::var("TERM").is_ok_and(|v|v=="xterm-kitty" || v.ends_with("-direct"));
+        Self { rgb, before: Vec::new(), size: (0, 0), output: String::new() }
     }
     fn update(&mut self, screen: Screen) {
         use std::fmt::Write as _;
@@ -233,7 +315,7 @@ impl Renderer {
                 continue;
             }
             write!(self.output, "\x1b[{};1H", y + 1).expect("writing to a String");
-            Screen::ansi_row(row, &mut self.output);
+            Screen::paint_row(row, &mut self.output,self.rgb);
         }
         self.size = size;
         self.before = screen.cells;
@@ -251,6 +333,12 @@ impl Renderer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn queued_shortcut_is_processed_before_polling() {
+        LOOKAHEAD.set(Some(b'2'));
+        assert_eq!(next_event((80,24)).unwrap(), Some(Key::Ch('2')));
+        assert_eq!(LOOKAHEAD.get(), None);
+    }
     #[test]
     fn unchanged_rows_emit_no_bytes_and_resize_repaints() {
         let mut renderer = Renderer::new();
@@ -299,6 +387,26 @@ mod tests {
                 assert!(row.contains("38;5;231;49m"));
                 assert!(!row.contains("48;5;"));
             }
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+    #[test]
+    fn styles_restore_weight_slant_and_default_background() {
+        let mut s=Screen::new(4,1);
+        s.put(0,0,"code",117,None,4);
+        s.strong(0,0,1);s.italic(1,0,1);
+        for rgb in [true,false]{
+            let mut out=String::new();
+            Screen::paint_row(&s.cells,&mut out,rgb);
+            assert!(out.contains("\x1b[22m") && out.contains("\x1b[23m"));
+            assert!(out.contains(";49m") && !out.contains(";48;"));
+            assert_eq!(out.contains("38;2;"),rgb);
+            assert!(out.ends_with("\x1b[0m"))
         }
     }
 }

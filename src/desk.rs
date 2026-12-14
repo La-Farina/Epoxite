@@ -4,11 +4,17 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     process::{Command, Stdio},
 };
+#[path="picker.rs"]
+mod picker;
+#[path="navigator.rs"]
+mod navigator;
 const DEFAULT: &str = r#"[appearance]
 theme = "terminal"
 accent = 117
 mouse = true
 line_numbers = true
+wrap = true
+outline = true
 
 [layout]
 assembly = 30
@@ -54,7 +60,7 @@ pub(super) fn args() -> Result<Vec<String>, String> {
     };
     let path = || a.get(1).map(Path::new).ok_or("Missing path".to_string());
     match cmd.as_str() {
-        "--version" | "-V" => println!("Epoxite 1.1a"),
+        "--version" | "-V" => println!("Epoxite 1.1b"),
         "themes" => println!("midnight  paper  terminal"),
         "config" => {
             fs::create_dir_all(config()).map_err(|e| e.to_string())?;
@@ -117,8 +123,8 @@ pub(super) fn args() -> Result<Vec<String>, String> {
     Ok(vec!["--desk-done".into()])
 }
 const HOME:&str="Open file   Ctrl+O\nOpen project\nOpen raw bytes\nPaste hex\nPaste bits\nRecent files\nSettings\nKeyboard shortcuts\nQuit";
-const ACTIONS:&str="Open file   Ctrl+O\nOpen project\nOpen raw bytes\nPaste hex\nPaste bits\nRecent files\nGo to line or address   Ctrl+G\nFunctions\nStrings\nELF dependencies\nCalls\nRecovery details\nFind in folder   Ctrl+F\nFind references in buffer\nGo to definition\nRename identifier (text)\nReplace all\nMatch bracket\nToggle fold\nToggle bookmark\nBookmarks\nComment line\nCompare with generated Rust\nFormat with rustfmt\nCargo check (trusted project only)\nTabs\nBack\nForward\nResize panels\nCycle theme\nSettings\nKeyboard shortcuts\nSave   s\nQuit";
-const HELP:&str="Ctrl+P   Search commands\nCtrl+O   Open file\nCtrl+G   Jump to line or 0x address\nCtrl+F   Search explorer folder\nv        Binary / assembly\nTab      Next pane\n1 2 3    Assembly / Rust / Files\n! @ #    Fullscreen pane\nh j k l  Move • h/l change ASM function\nEnter    Open or jump to Rust\nw Esc    Start / stop editing\ns q      Save / quit\n/        Search active pane\n?        Help or search file contents in Files\nc p C    Copy / paste / copy path\nU R      Undo / redo (Ctrl+Z / Ctrl+Y)\nt        Toggle trash\nn N      New file / folder\nd D      Trash / permanent delete in Files\nb        Bookmark line\n[ ]      Back / forward\nDrag     Copy text from one line";
+const ACTIONS:&str="Open file   Ctrl+O\nOpen project\nOpen raw bytes\nPaste hex\nPaste bits\nRecent files\nGo to line or address   Ctrl+G\nFunctions   f\nNext readable function   .\nPrevious readable function   ,\nToggle readable list   g\nToggle hex grid   x\nStrings\nELF dependencies\nCalls\nRecovery details\nFind in folder   Ctrl+F\nFind references in buffer\nGo to definition\nRename identifier (text)\nReplace all\nMatch bracket\nToggle fold\nToggle line wrap   z\nToggle bookmark\nBookmarks\nComment line\nCompare with generated Rust\nFormat with rustfmt\nCargo check (trusted project only)\nTabs\nBack\nForward\nResize panels\nCycle theme\nSettings\nKeyboard shortcuts\nSave   s\nQuit";
+const HELP:&str="Ctrl+P   Search commands\nCtrl+O   Open file\nCtrl+G   Jump to line or 0x address\nCtrl+F   Search explorer folder\nf        Functions with Rust preview\nTab      Change filter in Functions\n← →      Page the Rust preview\n, .      Previous / next readable function\ng        Toggle readable list\nx        Hex grid / binary bits\nn N      Next / previous Rust search hit\nz        Toggle line wrap in Rust\nv        Binary / assembly\nTab      Next pane\n1 2 3    Assembly / Rust / Files\n! @ #    Fullscreen pane\nh j k l  Move • h/l change ASM function\nEnter    Open, jump to Rust or follow name\nw Esc    Start / stop editing\ns q      Save / quit\n/        Search active pane\n?        Help or search file contents in Files\nc p C    Copy / paste / copy path\nU R      Undo / redo (Ctrl+Z / Ctrl+Y)\nt        Toggle trash\nn N      New file / folder\nd D      Trash / permanent delete in Files\nb        Bookmark line\n[ ]      Back / forward\nDrag     Copy text from one line";
 #[derive(Default)]
 pub(super) struct Desk {
     pub theme: String,
@@ -126,11 +132,23 @@ pub(super) struct Desk {
     pub tab: usize,
     pub indent: bool,
     pub numbers: bool,
+    pub wrap:bool,
+    pub hide_outline: bool,
+    pub readable: Vec<usize>,
+    pub grid: bool,
+    pub grid_top: Option<usize>,
+    pub search: find::Search,
+    browser: navigator::Browser,
+    pub(super) rust_rows: Vec<rows::Row>,
+    pub(super) aliases:BTreeMap<u64,&'static str>,
     pub mouse: bool,
     pub left: usize,
     pub right: usize,
     pub original: String,
     coverage: String,
+    pub(super) stats: chrome::Summary,
+    recent_paths:Vec<String>,
+    pub(super) from_home:bool,
     cache: bool,
     count: usize,
     bindings: Vec<(Key, Key)>,
@@ -145,7 +163,7 @@ pub(super) struct Desk {
     pub(super) marks: Vec<usize>,
     pub(super) back: Vec<usize>,
     pub(super) forward: Vec<usize>,
-    drag: Option<(usize, usize)>,
+    pub(crate) drag: Option<(usize, usize)>,
     rows: Vec<usize>,
     names: BTreeMap<String, usize>,
 }
@@ -157,6 +175,7 @@ impl Desk {
             tab: 4,
             indent: true,
             numbers: true,
+            wrap:true,
             mouse: true,
             left: 30,
             right: 20,
@@ -178,6 +197,8 @@ impl Desk {
                 "tab_width" if (1..=16).contains(&n) => d.tab = n,
                 "auto_indent" => d.indent = v != "false",
                 "mouse" => d.mouse = v != "false",
+                "wrap" => d.wrap = v != "false",
+                "outline" => d.hide_outline = v == "false",
                 "line_numbers" => d.numbers = v != "false",
                 "cache" => d.cache = v != "false",
                 k => {
@@ -203,6 +224,7 @@ impl Desk {
             }
         }
         if home {
+            d.recent_paths=fs::read_to_string(config().join("recent")).unwrap_or_default().lines().take(4).map(str::to_owned).collect();
             d.menu("Welcome", HOME)
         }
         d
@@ -240,9 +262,23 @@ fn declaration(s: &str) -> Option<&str> {
     Some(l.strip_prefix("fn ")?.split(['(', '<', ' ']).next()?)
 }
 fn identity(b: &BinaryInfo) -> String {
+    identity_for(b, "1.1b")
+}
+fn same_session(b: &BinaryInfo, key: &str) -> bool {
+    // The local 1.1c preview also used this cursor and bookmark format. Keep generated-code
+    // caches version-specific so that a new release always recomputes them.
+    ["1.1b", "1.1c", "1.1a", "1.0h"].iter().any(|v| identity_for(b, v) == key)
+}
+fn identity_for(b: &BinaryInfo, version: &str) -> String {
     let mut h = DefaultHasher::new();
-    ("1.1a", &b.data, &b.arch, b.base, b.raw, &b.path).hash(&mut h);
+    (version, &b.data, &b.arch, b.base, b.raw, &b.path).hash(&mut h);
     format!("{:016x}", h.finish())
+}
+fn expand_path(p:&Path) -> PathBuf{
+    if let (Ok(rest),Some(home))=(p.strip_prefix("~"),env::var_os("HOME")){
+        return PathBuf::from(home).join(rest);
+    }
+    p.to_path_buf()
 }
 fn word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -256,95 +292,73 @@ fn token(e: &Editor) -> String {
 pub(super) fn paint(s: &mut Screen, x: usize, y: usize, line: &str, fg: u8, rust: bool) {
     let mut rest = line;
     let mut pos = x;
+    let mut definition = false;
     while let Some(c) = rest.chars().next() {
-        let n = if rest.starts_with("//") {
+        let comment = rest.starts_with("//");
+        let n = if comment {
             rest.len()
         } else if c == '"' {
-            rest[1..].find('"').map_or(rest.len(), |i| i + 2)
+            let mut slash = false;
+            rest.char_indices()
+                .skip(1)
+                .find_map(|(i, ch)| {
+                    if ch == '"' && !slash {
+                        return Some(i + 1);
+                    }
+                    slash = ch == '\\' && !slash;
+                    None
+                })
+                .unwrap_or(rest.len())
         } else if word(c) {
             rest.len() - rest.trim_start_matches(word).len()
         } else {
             c.len_utf8()
         };
-        let t = &rest[..n];
-        let color = match t {
+        let token = &rest[..n];
+        let after = &rest[n..];
+        let decl = definition && word(c);
+        let color = match token {
             "pub" | "fn" | "let" | "mut" | "if" | "else" | "while" | "loop" | "match"
-            | "return" | "unsafe" | "struct" | "impl" | "for" | "in" | "use" | "as" | "break" => {
-                181
+            | "return" | "unsafe" | "struct" | "impl" | "for" | "in" | "use" | "as" | "break"
+            | "const" | "enum" | "where" | "mod" | "ref" | "move" | "trait" | "self" | "type"
+            | "static" | "extern" | "continue" | "async" | "await" => 183,
+            "Option" | "Result" | "Vec" | "String" | "u16" | "i16" | "i8" | "isize" | "f32"
+            | "f64" | "u8" | "i32" | "u32" | "usize" | "i64" | "u64" | "i128" | "u128" | "bool"
+            | "str" | "char" => 116,
+            "Some" | "Ok" | "Err" | "None" | "true" | "false" => 180,
+            _ if comment => 108,
+            _ if c == '"' => 151,
+            _ if c.is_ascii_digit() => 180,
+            _ if rust && word(c) && after.starts_with('!') => 218,
+            _ if rust && (decl || word(c) && after.starts_with('(')) => 111,
+            _ if !rust
+                && "wxr".contains(c)
+                && token.len() > 1
+                && token[1..].parse::<u8>().is_ok() =>
+            {
+                111
             }
-            "u8" | "i32" | "u32" | "usize" | "i64" | "u64" | "bool" | "add" | "sub" | "mov"
-            | "ret" | "ldr" | "str" | "cmp" | "bl" => 121,
-            _ if t.starts_with("//") => 108,
-            _ if c == '"' || c.is_ascii_digit() => 180,
-            _ if !rust && "wxr".contains(c) && t.len() > 1 && t[1..].parse::<u8>().is_ok() => 111,
+            "add" | "sub" | "mov" | "ret" | "ldr" | "cmp" | "bl" if !rust => 116,
+            "=" | "+" | "-" | "*" | ">" | "<" | "^" | "&" | "|" | "!" | "%" => 117,
+            "(" | ")" | "{" | "}" | "[" | "]" | ":" | "," | ";" | "." => 250,
             _ => fg,
         };
-        let w = t.chars().count();
-        s.put(pos, y, t, color, None, w);
-        pos += w;
-        rest = &rest[n..];
+        let count = token.chars().count();
+        s.put(pos, y, token, color, None, count);
+        if decl {
+            s.strong(pos, y, count)
+        }
+        if comment {
+            s.italic(pos, y, count)
+        }
+        if !c.is_whitespace() {
+            definition = rust && token == "fn"
+        }
+        pos += count;
+        rest = after;
     }
 }
 impl App {
-    pub(super) fn overlay(&self, s: &mut Screen, w: usize, h: usize) {
-        let u = &self.ui;
-        let home=u.title=="Welcome";
-        let width=w.min(if home{56}else{78});
-        let x = (w - width) / 2;
-        let height=h.min(if u.ask{8}else if home{14}else{(u.list.len()+5).clamp(8,23)});
-        let y = (h - height) / 2;
-        let r = Rect {
-            x,
-            y,
-            w: width,
-            h: height,
-        };
-        let caption=if home{"EPOXITE  1.1a".to_string()}else{u.title.clone()};
-        s.frame(r,&caption,false);
-        if home&&y>=2{
-            let tag="BINARY  /  RUST";
-            s.put((w-tag.len())/2,y-2,tag,247,None,tag.len());
-        }
-        let mut put = |row: usize, t: &str, color| s.put(x + 2, y + row, t, color, None, width - 4);
-        let tail:String=u.query.chars().rev().take(width.saturating_sub(8)).collect::<Vec<_>>().into_iter().rev().collect();
-        if u.query.is_empty()&&!u.ask{put(1,if home{"Welcome   ·   Type to filter"}else{"Search…"},249);}
-        else{put(1,&format!("› {tail}█"),231);}
-        if u.ask{
-            put(3,match u.title.as_str(){
-                "Paste hex"=>"Example   00 00 01 0b c0 03 5f d6",
-                "Paste bits"=>"Eight bits per byte, in file order",
-                "ARCH PATH"=>"Example   aarch64 ./sample.raw",
-                "Open file"|"Open project"=>"Enter a relative or absolute path",
-                _=>""
-            },247);
-        }
-        let items = u.matches();
-        if items.is_empty()&&!u.ask{put(3,"No matches",247)}
-        let cap = height - 5;
-        for (k, i) in items
-            .iter()
-            .enumerate()
-            .skip((u.pick / cap) * cap)
-            .take(cap)
-        {
-            let on = k == u.pick;
-            let (label,key)=u.list[*i].split_once("   ").unwrap_or((&u.list[*i],""));
-            let marker=if on{"›"}else{" "};
-            let text=if !key.is_empty() && (home||u.title=="Commands") && label.len()+key.len()+9<width{
-                format!("{marker}  {label:<space$}{key}",space=width-8-key.len())
-            }else{format!("{marker}  {}",u.list[*i])};
-            put(3+k%cap,&text,if on{231}else{249});
-        }
-        put(
-            height - 2,
-            if u.ask {
-                "Enter accept   Esc cancel"
-            } else {
-                if width<46{"↑↓ Move  Enter  Esc"}else{"↑↓ Move    Enter Select    Esc Close"}
-            },
-            110,
-        );
-    }
     pub(super) fn recent(&self, p: &Path) {
         let file = config().join("recent");
         let Ok(p) = p.canonicalize() else { return };
@@ -393,12 +407,28 @@ impl App {
             (output.source,output.count)
         };
         self.ui.count = result.1;
+        self.ui.stats = chrome::Summary::parse(&self.ui.coverage);
         self.ui.names = b
             .funcs
             .iter()
             .enumerate()
             .map(|(i, f)| (name(f), i))
             .collect();
+        self.ui.aliases.clear();
+        self.ui.readable = b.funcs.iter().enumerate()
+            .filter(|(_, f)| self.ui.stats.get(f.address).0 == "readable")
+            .map(|(i, _)| i).collect();
+        // Only suggest names for anonymous, source-level functions.
+        // Leave the actual symbols and the user's editor buffer unchanged.
+        for block in result.0.split_inclusive("\n}\n"){
+            let Some((_,body))=block.split_once("pub fn recovered_") else{continue};
+            let Some((addr,_))=body.split_once('(') else{continue};
+            let Ok(addr)=u64::from_str_radix(addr,16) else{continue};
+            if self.ui.stats.get(addr).0!="readable" {continue}
+            let start=block.len()-body.len()-"pub fn recovered_".len();
+            let (label,_)=lift::style::shapes(&block[start..]);
+            if !label.is_empty(){self.ui.aliases.insert(addr,label);}
+        }
         Ok(result)
     }
     pub(super) fn align_start(&mut self,resume:bool){
@@ -406,9 +436,17 @@ impl App {
         self.func_index=0;
         self.rust.row=0;
         self.rust.col=0;
-        if let Some((row,idx))=self.rust.lines.iter().enumerate().find_map(|(r,l)| self.ui.names.get(declaration(l)?).map(|&i|(r,i))){
-            self.func_index=idx;self.rust.row=row;self.rust.scroll=row;
+        let mut fallback=None;
+        if let Some(bin)=self.bin.as_ref(){
+            for (row,line) in self.rust.lines.iter().enumerate(){
+                let Some(&idx)=declaration(line).and_then(|n|self.ui.names.get(n)) else {continue};
+                fallback.get_or_insert((row,idx));
+                if self.ui.stats.get(bin.funcs[idx].address).0=="readable" {
+                    fallback=Some((row,idx));break;
+                }
+            }
         }
+        if let Some((row,idx))=fallback{self.func_index=idx;self.rust.row=row;self.rust.scroll=row;}
     }
     pub(super) fn session(&self) -> io::Result<()> {
         let Some(b) = &self.bin else { return Ok(()) };
@@ -475,7 +513,7 @@ impl App {
             return;
         };
         let mut it = data.lines().skip(3);
-        if it.next() != Some(identity(b).as_str()) {
+        if !it.next().is_some_and(|key| same_session(b, key)) {
             return;
         }
         let fields: Vec<_> = it
@@ -544,6 +582,8 @@ impl App {
             .position(|l| declaration(l) == Some(n.as_str()))
         {
             self.jump(row);
+            // Show the function body immediately, even after a long forward jump.
+            self.rust.scroll = row;
             true
         } else {
             self.status = format!("{} • no matching Rust definition", f.name);
@@ -561,7 +601,7 @@ impl App {
         self.rust.row = row.min(self.rust.lines.len() - 1);
         self.rust.home()
     }
-    fn sync_function(&mut self) {
+    pub(crate) fn sync_function(&mut self) {
         if !self.generated_file || self.asm.dirty || self.focus != Pane::Rust {
             return;
         }
@@ -581,7 +621,7 @@ impl App {
         }
     }
     fn open_path(&mut self, p: &Path) -> io::Result<()> {
-        let path = p.canonicalize()?;
+        let path = expand_path(p).canonicalize()?;
         if path.is_dir() {
             self.open_project(&path)
         } else if is_probably_binary(&path)? {
@@ -606,14 +646,14 @@ impl App {
     fn execute(&mut self, action: &str, arg: &str, i: usize) -> io::Result<()> {
         match action {
             "Open file" | "Recent files" | "Tabs" => self.open_path(Path::new(arg))?,
-            "Open project" => self.open_project(&Path::new(arg).canonicalize()?)?,
+            "Open project" => self.open_project(&expand_path(Path::new(arg)).canonicalize()?)?,
             "Paste hex"|"Paste bits"=>self.pasted(arg,action=="Paste bits")?,
             "Choose raw CPU"=>self.choose_cpu(arg)?,
             "ARCH PATH" => {
                 let (arch, path) = arg
                     .split_once(' ')
                     .ok_or(io::Error::other("Use aarch64 /path/to/file"))?;
-                self.load_binary(&Path::new(path).canonicalize()?, Some(arch), 0, None)?
+                self.load_binary(&expand_path(Path::new(path)).canonicalize()?, Some(arch), 0, None)?
             }
             "Line or 0x address" => {
                 if arg.starts_with("0x") {
@@ -783,6 +823,18 @@ impl App {
                     self.place(r)
                 }
             }
+            "Next readable function" => self.jump_readable(1),
+            "Previous readable function" => self.jump_readable(-1),
+            "Toggle hex grid" => self.toggle_grid()?,
+            "Toggle readable list" => {
+                self.ui.hide_outline = !self.ui.hide_outline;
+                self.status = if self.ui.hide_outline {"Readable list hidden"} else {"Readable list on   ·   needs a wide binary workspace"}.into();
+            }
+            "Toggle line wrap" => {
+                self.ui.wrap=!self.ui.wrap;
+                self.rust.scroll_x=0;
+                self.status=if self.ui.wrap{"Line wrap on"}else{"Line wrap off"}.into()
+            }
             "Resize panels" => self.ui.input("Assembly% Explorer%"),
             "Replace all" => self.ui.input("Replace: old => new"),
             "Rename identifier (text)" => self.ui.input("Rename to"),
@@ -798,7 +850,9 @@ impl App {
                         .iter()
                         .position(|l| declaration(l) == Some(&t))
                         .ok_or(io::Error::other("No matching function"))?;
-                    self.jump(r)
+                    self.jump(r);
+                    self.rust.scroll=r;
+                    self.status="Definition   ·   [ to go back".into();
                 } else {
                     self.show_rows(
                         "References",
@@ -930,19 +984,17 @@ impl App {
                     &String::from_utf8_lossy(&out.stderr),
                 )
             }
-            "Functions" | "Strings" | "Calls" | "Recovery details" => {
+            "Functions" => self.browse_functions()?,
+            "Strings" | "Calls" | "Recovery details" => {
                 let b = self
                     .bin
                     .as_ref()
                     .ok_or(io::Error::other("Open a binary first"))?;
-                let defs: std::collections::BTreeSet<_> =
-                    self.ui.original.lines().filter_map(declaration).collect();
                 match cmd{
-"Functions"=>self.ui.show(cmd,b.funcs.iter().map(|f|format!("0x{:08x}  {:10}  {}",f.address,if defs.contains(name(f).as_str()){"Name match"}else{"Unmapped"},f.name)).collect()),
 "Strings"=>self.ui.menu(cmd,&program_analysis::strings_report(b)),
 "Calls"=>self.ui.menu(cmd,&decompile_aarch64_calls::report(b)),
 _ if !self.ui.coverage.is_empty()=>self.ui.show(cmd,self.ui.coverage.lines().map(|l|l.replace('\t',"  ")).collect()),
-_=>self.ui.menu(cmd,&format!("{} • {} • {} functions/ranges\n{} generated functions including partial paths\nName match = symbol matches a generated fn\nUnmapped = no matching generated name\nNo equivalence claim. Check assembly.\nTruncated input: {}",b.format,b.arch,b.funcs.len(),self.ui.count,b.truncated))
+_=>self.ui.menu(cmd,&format!("{} • {} • {} functions/ranges\n{} generated functions including partial paths\nNo equivalence claim. Check assembly.\nTruncated input: {}",b.format,b.arch,b.funcs.len(),self.ui.count,b.truncated))
 }
             }
             _ => {}
@@ -994,24 +1046,16 @@ _=>self.ui.menu(cmd,&format!("{} • {} • {} functions/ranges\n{} generated fu
     }
     fn mouse_event(&mut self, b: u16, x: usize, y: usize) {
         let (w, h) = term::dimensions();
-        if y < 2 || y >= h - 4 {
-            return;
+        let Some((pane,frame))=self.panes(w,h).into_iter().find(|(_,r)|
+            x>=r.x && x<r.x+r.w && y>=r.y && y<r.y+r.h) else{return};
+        let frame=if pane==Pane::Files{
+            if self.outline_click(frame,x,y,b){return}
+            self.files_area(frame)
+        }else{frame};
+        let area=chrome::body(frame);
+        if pane==Pane::Assembly && self.bits && self.ui.grid {
+            self.grid_click(frame,b,x,y);return
         }
-        let l = (w * self.ui.left / 100).max(24);
-        let r = w - (w * self.ui.right / 100).max(19);
-        let gap=usize::from(w>=90&&l>=25&&self.full.is_none());
-        if gap==1&&(x==l-1||x==r){return}
-        let (pane, start, width) = if (52..82).contains(&w)&&self.bin.is_some()&&self.full.is_none()&&self.focus!=Pane::Files {
-            if x<25{(Pane::Assembly,0,25)}else{(Pane::Rust,25,w-25)}
-        }else if w < 82 || self.full.is_some() {
-            (self.focus, 0, w)
-        } else if x < l {
-            (Pane::Assembly, 0, l-gap)
-        } else if x >= r {
-            (Pane::Files, r+gap, w - r-gap)
-        } else {
-            (Pane::Rust, l, r - l)
-        };
         if pane != self.focus {
             self.ui.drag = None;
             self.mode = Mode::Normal
@@ -1023,18 +1067,21 @@ _=>self.ui.menu(cmd,&format!("{} • {} • {} functions/ranges\n{} generated fu
             }
             return;
         }
+        if y<area.y||y>=area.y+area.h||x<area.x||x>=area.x+area.w{return}
         if pane == Pane::Files {
-            self.explorer.selected = (self.explorer.scroll + y.saturating_sub(3))
+            self.explorer.selected = (self.explorer.scroll + y-area.y)
                 .min(self.explorer.items.len().saturating_sub(1));
             return;
         }
-        let gutter=chrome::gutter(self.rust.lines.len(),width.saturating_sub(2),pane==Pane::Rust&&self.ui.numbers);
-        let Some(e) = self.selected_editor_mut() else {
-            return;
-        };
-        e.row = (e.scroll + y.saturating_sub(if pane == Pane::Rust { 2 } else { 3 }))
-            .min(e.lines.len() - 1);
-        e.col = (e.scroll_x + x.saturating_sub(start + 1 + gutter)).min(e.line().chars().count());
+        let gutter=chrome::gutter(self.rust.lines.len(),area.w,pane==Pane::Rust&&self.ui.numbers).max(1);
+        let col=x.saturating_sub(area.x+gutter);
+        let clicked=if pane==Pane::Rust {
+            self.ui.rust_rows.get(y-area.y).map(|p|p.hit(col))
+        }else{Some((self.asm.scroll+y-area.y,self.asm.scroll_x+col))};
+        let Some((row,col))=clicked else{return};
+        let Some(e)=self.selected_editor_mut() else{return};
+        e.row=row.min(e.lines.len()-1);
+        e.col=col.min(e.lines[e.row].chars().count());
         e.break_group();
         let (row, col, line) = (e.row, e.col, e.line());
         if b == 0 {
@@ -1055,38 +1102,67 @@ _=>self.ui.menu(cmd,&format!("{} • {} • {} functions/ranges\n{} generated fu
         }
     }
     fn dispatch(&mut self, key: Key) -> io::Result<()> {
+        if self.ui.title=="Functions" && self.bin.is_some(){ return self.browser_key(key); }
         if !self.ui.title.is_empty() {
-            let u = &mut self.ui;
-            match key {
-                Key::Escape | Key::CtrlC => {self.pending=None;u.title.clear()},
-                Key::Ch(c) => {
-                    u.query.push(c);
-                    u.pick = 0
+            let u=&mut self.ui;
+            let home=u.title=="Welcome";
+            if home {
+                let quick=match key{
+                    Key::Ch(c @ '1'..='4') if u.query.is_empty()=>Some((c as u8-b'1') as usize),
+                    Key::Mouse(0,x,y)=>u.quick_recent(x,y),
+                    _=>None,
+                };
+                if let Some(path)=quick.and_then(|k|u.recent_paths.get(k)).cloned(){
+                    u.title.clear();u.from_home=false;
+                    return self.open_path(Path::new(&path));
                 }
-                Key::Backspace => {
-                    u.query.pop();
-                    u.pick = 0
+                match key{
+                    Key::Ctrl('o')=>{u.from_home=true;u.input("Open file");return Ok(())},
+                    Key::Ctrl('p')=>{u.from_home=true;u.menu("Commands",ACTIONS);return Ok(())},
+                    Key::Ch('?')=>{u.from_home=true;u.menu("Keyboard shortcuts",HELP);return Ok(())},
+                    Key::Ch('q') if u.query.is_empty()=>{u.title.clear();self.mode=Mode::ConfirmQuit;return Ok(())},
+                    _=>()
                 }
-                Key::Up | Key::Mouse(64, ..) => u.pick = u.pick.saturating_sub(1),
-                Key::Down | Key::Mouse(65, ..) => {
-                    u.pick = (u.pick + 1).min(u.matches().len().saturating_sub(1))
+            }
+            let key=if let Key::Mouse(0,x,y)=key{
+                if u.ask{return Ok(())}
+                let Some(k)=u.click_menu(x,y) else{return Ok(())};
+                u.pick=k;
+                Key::Enter
+            }else{key};
+            match key{
+                Key::Escape|Key::CtrlC=>{
+                    self.pending=None;
+                    if u.from_home{u.from_home=false;u.menu("Welcome",HOME)}
+                    else{u.title.clear()}
                 }
-                Key::Enter => {
-                    let (i, arg) = if u.ask {
-                        (0, u.query.clone())
-                    } else {
-                        let Some(&i) = u.matches().get(u.pick) else {
-                            return Ok(());
-                        };
-                        (i, u.list[i].clone())
+                Key::Ch(c) if c!='\t'=>{u.query.push(c);u.pick=0}
+                Key::Backspace=>{u.query.pop();u.pick=0}
+                Key::Up|Key::Mouse(64,..)=>u.pick=u.pick.saturating_sub(1),
+                Key::Down|Key::Mouse(65,..)=>u.pick=(u.pick+1).min(u.matches().len().saturating_sub(1)),
+                Key::Home=>u.pick=0,
+                Key::End=>u.pick=u.matches().len().saturating_sub(1),
+                Key::PageUp=>u.pick=u.pick.saturating_sub(u.page_size()),
+                Key::PageDown=>u.pick=(u.pick+u.page_size()).min(u.matches().len().saturating_sub(1)),
+                Key::Enter=>{
+                    let (i,arg)=if u.ask{(0,u.query.clone())}else{
+                        let Some(&i)=u.matches().get(u.pick) else{return Ok(())};
+                        (i,u.list[i].clone())
                     };
-                    let title = std::mem::take(&mut u.title);
-                    self.full = None;
-                    self.execute(&title, &arg, i)?
+                    let title=std::mem::take(&mut u.title);
+                    let back=home || u.from_home;
+                    u.from_home=false;
+                    self.full=None;
+                    let result=self.execute(&title,&arg,i);
+                    self.ui.from_home=back&&!self.ui.title.is_empty();
+                    result?;
                 }
-                _ => {}
+                _=>()
             }
             return Ok(());
+        }
+        if self.mode==Mode::Prompt(Prompt::CodeSearch) && self.focus==Pane::Rust{
+            self.find_input(key);return Ok(());
         }
         if !matches!(self.mode, Mode::Normal | Mode::Write) {
             self.handle(key);
@@ -1119,7 +1195,18 @@ _=>self.ui.menu(cmd,&format!("{} • {} • {} functions/ranges\n{} generated fu
             .find(|(k, _)| *k == key)
             .map(|(_, k)| *k)
             .unwrap_or(key);
+        if self.focus==Pane::Assembly && self.bits && self.ui.grid && self.grid_key(key){return Ok(())}
         match key {
+            Key::Ch('/') if self.focus==Pane::Rust => self.begin_find(),
+            Key::Ch('n'|'N') if self.focus==Pane::Rust => self.find_again(key==Key::Ch('N')),
+            Key::Escape if self.focus==Pane::Rust && self.ui.search.active()=>self.end_find(),
+            Key::Enter if self.focus==Pane::Rust => self.command("Go to definition")?,
+            Key::Ch('g') => self.command("Toggle readable list")?,
+            Key::Ch('x') => self.toggle_grid()?,
+            Key::Ch('.') => self.jump_readable(1),
+            Key::Ch(',') => self.jump_readable(-1),
+            Key::Ch('z') if self.focus==Pane::Rust=>self.command("Toggle line wrap")?,
+            Key::Ch('f')=>self.command("Functions")?,
             Key::Ch('v')=>self.flip_view()?,
             Key::Ch('w'|'p') if self.bits && self.focus==Pane::Assembly=>self.status="Read-only bytes • v for assembly notes".into(),
             Key::Ctrl('p') => self.ui.menu("Commands", ACTIONS),
@@ -1146,6 +1233,10 @@ _=>self.ui.menu(cmd,&format!("{} • {} • {} functions/ranges\n{} generated fu
     }
     pub(super) fn event(&mut self, key: Key) {
         let row = self.rust.row;
+        let edited = self.mode==Mode::Write ||
+            (self.mode==Mode::Normal && self.ui.title.is_empty() && matches!(key,Key::Ch('w'|'p'|'U'|'R')|Key::Ctrl('z'|'y'))) ||
+            (!self.ui.title.is_empty() && self.ui.title!="Functions" && matches!(key,Key::Enter|Key::Mouse(0,..)));
+        if edited {self.ui.search=find::Search::default()}
         if let Err(e) = self.dispatch(key) {
             self.status = e.to_string()
         }
@@ -1213,9 +1304,51 @@ mod tests {
         assert_ne!(key, identity(&b))
     }
     #[test]
+    fn previous_sessions_only_match_the_same_input() {
+        let mut b = BinaryInfo::open(Path::new("examples/add.raw"), Some("x86_64"), 0).unwrap();
+        for v in ["1.1c", "1.1a", "1.0h"] {
+            let key = identity_for(&b, v);
+            assert!(same_session(&b, &key));
+            assert_ne!(key, identity(&b));
+            b.base = 16;
+            assert!(!same_session(&b, &key));
+            b.base = 0;
+        }
+    }
+    #[test]
     fn clipped_unicode() {
         let mut s = Screen::new(12, 2);
         paint(&mut s, 1, 1, "let π = \"αβ\"; // test", 253, true);
         s.theme("paper", 121)
+    }
+}
+
+#[cfg(test)]
+mod screen_checks {
+    use super::*;
+    #[test]
+    fn picker_adapts_to_short_and_narrow_terminals() {
+        let mut app = App::new(&Options::default()).unwrap();
+        app.ui = Desk::default();
+        app.bin = Some(BinaryInfo::open(Path::new("examples/add.o"), None, 0).unwrap());
+        for w in [30,39,44,55,68,78,80,89,108,148] {
+            for h in [8,9,10,12,14,17,25,48] {
+                for title in ["Functions","Commands","Welcome"] {
+                    if title == "Functions" {
+                        app.browse_functions().unwrap();
+                        for c in "add".chars(){app.browser_key(Key::Ch(c)).unwrap();}
+                    } else {
+                        app.ui.menu(title, "add\nsecond\nthird");
+                        app.ui.query = "add".into();
+                    }
+                    let s = app.canvas(w, h);
+                    let rows = (0..h).map(|row| s.row_text(row)).collect::<Vec<_>>().join("\n");
+                    let label = if title=="Welcome" && w>=54 && h>=17 {"Binary to Rust   /   v1.1b"} else if title=="Welcome" {"EPOXITE"}else{title};
+                    assert!(rows.contains(label), "{title} at {w}x{h}");
+                    assert!(rows.contains("▎") && rows.contains("add") && rows.contains("Enter"), "{rows}");
+                    assert_eq!(app.ui.matches(), vec![0]);
+                }
+            }
+        }
     }
 }

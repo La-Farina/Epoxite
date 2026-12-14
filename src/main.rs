@@ -31,6 +31,10 @@ mod view;
 mod machine;
 mod linear;
 mod chrome;
+mod rows;
+mod sidebar;
+mod find;
+mod hexgrid;
 
 use binary::BinaryInfo;
 use editor::Editor;
@@ -43,9 +47,6 @@ use term::{Key, Rect, Renderer, Screen, Terminal};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Pane { Assembly, Rust, Files }
-impl Pane {
-    fn name(self) -> &'static str { match self { Self::Assembly => "ASM", Self::Rust => "RUST", Self::Files => "FILES" } }
-}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Prompt { CodeSearch, FileSearch, ContentSearch, NewFile, NewFolder }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,6 +100,7 @@ impl Explorer {
     }
 }
 
+#[cfg_attr(test, derive(Default))]
 struct Options {
     view:Option<lift::style::View>,
     inline:Option<Vec<u8>>,
@@ -138,8 +140,8 @@ struct Options {
 }
 fn usage() {
     println!("Machine code: epoxite FILE.raw | --hex '89 f8 01 f0 c3' | --bits '10001001 ...'\n  Optional --raw aarch64|x86_64|x86 and --base 0x1000. Text files use .hex or .bits.\n  Raw architecture guesses use return bytes and can be wrong.");
-    println!("Epoxite 1.1a | inspect, coverage, lift, functions, symbols, strings, decompile FILE [-o DIR], open PATH, verify DIR, config, themes, doctor\nCtrl+P commands / ? help / Tab pane / Ctrl+O open / Ctrl+G jump");
-    println!("Epoxite 1.1a — dependency-free terminal binary inspector / Rust editor\n\n\
+    println!("Epoxite 1.1b | inspect, coverage, lift, functions, symbols, strings, decompile FILE [-o DIR], open PATH, verify DIR, config, themes, doctor\nCtrl+P commands / ? help / f functions / , . readable / x hex / Tab pane / Ctrl+O open / Ctrl+G jump");
+    println!("Epoxite 1.1b — dependency-free terminal binary inspector / Rust editor\n\n\
 Usage: epoxite [FILE] [OPTIONS]\n\n\
   FILE                 ELF executable, raw binary, PE/Mach-O or text file\n\
   --raw ARCH           Treat FILE as machine code (x86_64, aarch64, x86)\n\
@@ -356,7 +358,7 @@ impl App {
         let input_path=b.path.clone();
         let path=input_path.as_path();
         let base_dir=output_dir(path,out);
-        let (source,recovered)=self.analysis(&b,&base_dir,resume)?;
+        let (source,_recovered)=self.analysis(&b,&base_dir,resume)?;
         let ws=if resume{base_dir}else{view::workspace(base_dir,&source)?};
         let rust_path=ws.join("src/lib.rs");
         let dirty=!rust_path.is_file();
@@ -365,6 +367,8 @@ impl App {
         self.bits=true;
         self.full=None;
         self.ui.original=source;
+        self.ui.search = find::Search::default();
+        self.ui.grid = false;
         self.bin = Some(b);
         self.func_index = 0;
         self.workspace = ws;
@@ -376,13 +380,13 @@ impl App {
         let _=self.explorer.cd(path.parent().unwrap_or(Path::new(".")).to_path_buf());
         self.reload_asm()?;
         self.focus = Pane::Rust;
-        self.status = format!("Generated functions (including partial)  {}{}",recovered,if self.bin.as_ref().is_some_and(|b|b.truncated){" • truncated input"}else{""});
+        self.status = self.ui.stats.label();
         Ok(())
     }
     fn reload_asm(&mut self) -> io::Result<()> {
         let Some(bin) = self.bin.as_ref() else { return Ok(()); };
         let selected = bin.funcs.get(self.func_index);
-        if self.bits {let offset=selected.map_or(0,|f|f.offset);self.bytes_at(offset);return Ok(())}
+        if self.bits {let offset=selected.map_or(0,|f|f.offset);self.ui.grid_top=Some(offset);self.bytes_at(offset);return Ok(())}
         let asm_path = selected.map(|f| self.workspace.join("assembly").join(format!("{:x}.asm", f.address)));
         let contents = if let Some(p) = asm_path.filter(|p| p.exists()) {
             fs::read_to_string(p)?
@@ -425,6 +429,7 @@ impl App {
         self.ui.fold=None;
         self.ui.back.clear(); self.ui.forward.clear();
         self.ui.positions.insert(self.rust_path.clone(),(self.rust.row,self.rust.col,std::mem::take(&mut self.ui.marks)));
+        self.ui.search = find::Search::default();
         self.rust = Editor::from_text(&content, false);
         let (r,c,marks)=self.ui.positions.remove(path).unwrap_or_default();
         self.ui.marks=marks;
@@ -691,7 +696,7 @@ impl App {
                 if key == Key::Escape {
                     if let Some(e) = self.selected_editor_mut() { e.break_group(); }
                     self.mode = Mode::Normal;
-                    self.status = "Normal mode".into(); return;
+                    self.status = "Editing finished. Press s to save.".into(); return;
                 }
                 let spaces=" ".repeat(self.ui.tab);
                 let auto=self.ui.indent;
@@ -793,140 +798,6 @@ impl App {
     fn toggle_full(&mut self, pane: Pane) {
         if self.full == Some(pane) { self.full = None; }
         else { self.full = Some(pane); self.focus = pane; }
-    }
-    fn draw(&mut self, renderer: &mut Renderer) -> io::Result<()> {
-        let (width, height) = term::dimensions();
-        let mut screen = Screen::new(width, height);
-        if self.ui.title.is_empty(){
-            self.banner(&mut screen);
-            let top = 1;
-            let pane_h = height.saturating_sub(4);
-            if (52..82).contains(&width)&&self.bin.is_some()&&self.full.is_none()&&self.focus!=Pane::Files{
-                self.draw_pane(&mut screen,Pane::Assembly,Rect{x:0,y:top,w:25,h:pane_h});
-                self.draw_pane(&mut screen,Pane::Rust,Rect{x:25,y:top,w:width-25,h:pane_h});
-            } else if width < 82 || self.full.is_some() {
-                let pane = self.full.unwrap_or(self.focus);
-                let rect = Rect { x: 0, y: top, w: width, h: pane_h };
-                self.draw_pane(&mut screen, pane, rect);
-            } else {
-                let left = (width * self.ui.left / 100).max(24);
-                let right = (width * self.ui.right / 100).max(19);
-                let mid = width.saturating_sub(left + right);
-                let gap=usize::from(width>=90&&left>=25);
-                self.draw_pane(&mut screen, Pane::Assembly, Rect { x: 0, y: top, w: left-gap, h: pane_h });
-                self.draw_pane(&mut screen, Pane::Rust, Rect { x: left, y: top, w: mid, h: pane_h });
-                self.draw_pane(&mut screen, Pane::Files, Rect { x: left + mid+gap, y: top, w: right-gap, h: pane_h });
-            }
-            let mode = match self.mode {
-                Mode::Normal => "NORMAL", Mode::Write => "WRITE", Mode::Prompt(_) => "PROMPT",
-                Mode::ConfirmQuit | Mode::ConfirmDelete => "CONFIRM",
-            };
-            self.footer(&mut screen,mode);
-            match self.mode {
-                Mode::Prompt(p) => {
-                    let label = match p {
-                        Prompt::CodeSearch => "Search code / ", Prompt::FileSearch => "Find filename / ",
-                        Prompt::ContentSearch => "Search code in files ? ",
-                        Prompt::NewFile => "New file: ", Prompt::NewFolder => "New folder: ",
-                    };
-                    screen.put(1, height - 1, &format!("{}{}█", label, self.prompt), 121, None, width.saturating_sub(2));
-                }
-                Mode::ConfirmQuit => screen.put(1, height - 1,
-                    "Quit Epoxite? [s] Save & Quit  [d/q] Quit Without Saving  [Esc] Cancel", 221, None, width.saturating_sub(2)),
-                Mode::ConfirmDelete => {
-                    let file = self.deletion.as_ref().map(|e| e.path.display().to_string()).unwrap_or_default();
-                    screen.put(1, height - 1, &format!("PERMANENT DELETE {} ? [y] Yes [n/Esc] No", file), 203, None, width.saturating_sub(2));
-                }
-                Mode::Write | Mode::Normal => {}
-            }
-        }else{
-            self.overlay(&mut screen,width,height);
-        }
-        screen.theme(&self.ui.theme,self.ui.accent);
-        renderer.draw(screen)
-    }
-    fn draw_pane(&mut self, screen: &mut Screen, pane: Pane, rect: Rect) {
-        let focused = self.focus == pane;
-        match pane {
-            Pane::Assembly => {
-                let current = self.bin.as_ref().and_then(|b| b.funcs.get(self.func_index));
-                let heading = if self.bits {"1  BINARY".to_string()} else if let Some(b) = self.bin.as_ref() {
-                    format!("1  ASM  {} / {}", self.func_index + 1, b.funcs.len().max(1))
-                } else { "1  ASSEMBLY".into() };
-                screen.frame(rect, &heading, focused);
-                if let Some(f) = current {
-                    let caption = if self.bits {format!("{}  ·  0x{:x}",f.name,f.address)}else{format!("{}  ·  0x{:x}",f.name,f.address)};
-                    screen.put(rect.x + 2, rect.y + 1, &caption, 180, None, rect.w.saturating_sub(4));
-                }
-                let area = Rect { x: rect.x + 1, y: rect.y + 2, w: rect.w.saturating_sub(2), h: rect.h.saturating_sub(3) };
-                draw_editor(screen, &mut self.asm, area, focused, self.mode == Mode::Write, false, self.bits,None);
-            }
-            Pane::Rust => {
-                let heading = self.rust_path.file_name().and_then(|v| v.to_str()).unwrap_or("lib.rs");
-                screen.frame(rect, &format!("2  RUST   {}{}", heading, if self.rust.dirty {" *"} else {""}), focused);
-                let area = Rect { x: rect.x + 1, y: rect.y + 1, w: rect.w.saturating_sub(2), h: rect.h.saturating_sub(2) };
-                draw_editor(screen, &mut self.rust, area, focused, self.mode == Mode::Write, true,self.ui.numbers,self.ui.fold);
-            }
-            Pane::Files => {
-                let name = match self.explorer.view { ExplorerView::Directory => "3  FILES", ExplorerView::Trash => "3  TRASH", ExplorerView::Contents => "3  RESULTS" };
-                screen.frame(rect, name, focused);
-                let bg = None;
-                let label = if self.explorer.view == ExplorerView::Trash { "[Epoxite trash]".into() }
-                    else { chrome::tail(&self.explorer.dir.display().to_string(),rect.w.saturating_sub(4)) };
-                screen.put(rect.x + 2, rect.y + 1, &label, 109, bg, rect.w.saturating_sub(4));
-                let usable = rect.h.saturating_sub(3);
-                if self.explorer.selected < self.explorer.scroll { self.explorer.scroll = self.explorer.selected; }
-                if usable > 0 && self.explorer.selected >= self.explorer.scroll + usable {
-                    self.explorer.scroll = self.explorer.selected + 1 - usable;
-                }
-                for i in 0..usable {
-                    let idx = self.explorer.scroll + i;
-                    let Some(entry) = self.explorer.items.get(idx) else { break; };
-                    let highlight = focused && self.explorer.selected == idx;
-                    let icon=if highlight{"›"}else if entry.is_dir{"▸"}else{" "};
-                    let fg=if highlight{231}else if entry.is_dir{111}else{250};
-                    let suffix=if entry.is_dir{"/"}else{""};
-                    screen.put(rect.x+1,rect.y+2+i,&format!("{icon} {}{suffix}",entry.name),fg,None,rect.w.saturating_sub(2));
-                }
-            }
-        }
-    }
-}
-
-fn draw_editor(screen: &mut Screen, e: &mut Editor, rect: Rect, focused: bool, write: bool, rust: bool,numbers:bool,fold:Option<(usize,usize)>) {
-    if rect.w < 3 || rect.h == 0 { return; }
-    let gutter=chrome::gutter(e.lines.len(),rect.w,rust && numbers);
-    let text_w = rect.w.saturating_sub(gutter + usize::from(rust||!numbers));
-    e.ensure_visible(rect.h, text_w);
-    let bg = None;
-    for i in 0..rect.h {
-        let mut index = e.scroll + i;
-        if let Some((a,b))=fold {if e.scroll<=a && index>a{index+=b-a}}
-        let Some(line) = e.lines.get(index) else { continue; };
-        if gutter > 0 {
-            let n=gutter-2;
-            screen.put(rect.x,rect.y+i,&format!("{:>n$}",index+1),if index==e.row{231}else{247},bg,n);
-            screen.put(rect.x+n,rect.y+i,if index==e.row{"┃"}else{"│"},231,None,1);
-        }
-        let mut visible = line.chars().skip(e.scroll_x).take(text_w).collect::<String>();
-        if let Some((a,b))=fold {if index==a{visible=format!("… {} lines  {}",b-a,visible).chars().take(text_w).collect()}}
-        let fg = if line.trim_start().starts_with("//") { 108 }
-            else if rust && (line.contains("pub fn ") || line.trim_start().starts_with("fn ")) { 121 }
-            else if rust && (line.contains("if ") || line.contains("else") || line.contains("return ")) { 180 }
-            else if rust { 253 } else if line.contains("ret") { 181 } else { 250 };
-        if !rust && numbers && e.scroll_x==0 && line.is_ascii() && line.len()==22{
-            for (start,end,color) in [(0,10,247),(10,18,253),(18,22,180)]{
-                if text_w>start{screen.put(rect.x+start,rect.y+i,&line[start..end],if index==e.row{231}else{color},None,(text_w-start).min(end-start))}
-            }
-        }else{desk::paint(screen,rect.x+gutter,rect.y+i,&visible,fg,rust);}
-    }
-    if focused && e.row >= e.scroll && e.row < e.scroll + rect.h {
-        let x = e.col.saturating_sub(e.scroll_x);
-        if x < text_w {
-            let skip=fold.filter(|(a,b)|e.scroll<=*a&&e.row>*b).map_or(0,|(a,b)|b-a);
-            screen.highlight(rect.x + gutter + x, rect.y + e.row - e.scroll-skip,
-                232, if write { 221 } else { 231 });
-        }
     }
 }
 
@@ -1112,8 +983,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut render = Renderer::new();
     while app.running {
         if app.repaint{render=Renderer::new();app.repaint=false;}
+        let size=term::dimensions();
         app.draw(&mut render)?;
-        app.event(term::key()?);
+        if let Some(key)=term::next_event(size)? {
+            if size.0>=30 && size.1>=8 {app.event(key);}
+            else if !app.rust.dirty && !app.asm.dirty && matches!(key,Key::CtrlC|Key::Ch('q')) {app.running=false;}
+        }
     }
     if !app.rust.dirty && !app.asm.dirty { app.session()?; }
     Ok(())

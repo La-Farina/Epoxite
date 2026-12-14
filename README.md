@@ -1,21 +1,23 @@
 # Epoxite
 
-**Inspect an executable, recover Rust and edit it in the terminal.**
+**Inspect a binary and edit the Rust recovered from it, side by side in your terminal.**
 
-[Get v1.1a](https://github.com/La-Farina/Epoxite/releases/tag/v1.1a) · [Release notes](docs/releases/v1.1a.md) · [Commands](#command-reference) · [Keyboard controls](#terminal-controls) · [Benchmarks](#benchmarks) · [GPL-3.0-only](LICENSE)
+[Get v1.1b](https://github.com/La-Farina/Epoxite/releases/tag/v1.1b) · [Install](#install) · [First session](#first-session) · [Keys](#terminal-controls) · [CLI reference](#command-reference) · [Update log](CHANGELOG.md)
 
-Epoxite is an experimental Rust decompiler and three-pane editor. It reads Linux ELF files, raw machine code, hex and binary digits. It has no third-party Rust crate dependencies.
+![Epoxite shows binary bytes on the left, Fibonacci in editable Rust in the center, and functions and files on the right](docs/screenshots/workspace.png)
 
-**New in v1.1a**
+Epoxite is an experimental decompiler and editor for Linux ELF files, raw machine code, hex and binary digits. Its Rust recovery supports subsets of AArch64, x86_64 and 32-bit x86. Recovery depends on the instructions and metadata in each input. Epoxite has no third-party Rust crate dependencies.
 
-Find functions in stripped executables, select them by address and follow direct calls into recovered helpers. Choose simple Rust, annotated Rust or a register-level translation. Export the result as a file or a Cargo project with a map from addresses to Rust names.
+**[New in v1.1b](docs/releases/v1.1b.md)** · A Vim-inspired layout keeps the terminal background visible between thin white splits. The status line shows the current mode, file, architecture and cursor position. Press `f` to preview a function or `x` to inspect its bytes in hex. The editing keys are still `w` and `Esc`.
+
+[Start screen](docs/screenshots/start.png) · [Function browser](docs/screenshots/functions.png) · [Recovery limits](#understand-coverage) · [Benchmarks](#benchmarks)
 
 ## Install
 
 Use a recent stable Rust toolchain, Cargo, a system linker and a Unix terminal with `stty`. The following commands build the tagged release and try a bundled example.
 
 ```sh
-git clone --branch v1.1a https://github.com/La-Farina/Epoxite.git
+git clone --branch v1.1b https://github.com/La-Farina/Epoxite.git
 cd Epoxite
 sh install.sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -26,7 +28,7 @@ epoxite clean examples/add.o --function 0x10
 
 The installer tests the project and installs the release build at `~/.local/bin/epoxite`. To build without installing, run `cargo test --locked --offline` and `cargo build --release --locked --offline`.
 
-The last command selects the subtraction function in this particular object file.
+The last command selects the subtraction function at address `0x10` in the bundled object. Addresses vary between binaries.
 
 ```rust
 pub fn subtract(x: u32, y: u32) -> u32 {
@@ -35,6 +37,24 @@ pub fn subtract(x: u32, y: u32) -> u32 {
 ```
 
 Run `epoxite doctor` to check local tools. Assembly display can use GNU objdump or LLVM objdump. ELF dependency listing uses readelf. Formatting uses rustfmt. Some recovery passes use Python 3, including multi-binary recovery.
+
+## First session
+
+Run `epoxite` for the start screen or `epoxite examples/add.o` to open the bundled object directly.
+
+1. Press `f`, type `subtract` and select the result. With at least 78 columns and 15 rows, a read-only preview shows the matching Rust from the current buffer. Press `Enter` to jump to the bytes or `Esc` to cancel.
+2. Press `1` to focus the binary. Use `x` to switch between bits and hex. In the hex grid, move one byte with Left or Right and one row with Up or Down. Press `!` to expand the pane and `Esc` to restore the split.
+3. Press `2` to focus Rust. Type `/wrapping_sub` and press `Enter`. Use `n` and `N` to move between matches. Press `Esc` to clear the highlights.
+4. Press `w` to edit. The status line changes from **NORMAL** to **INSERT**. Press `Esc` to finish editing and `s` to save. A `[+]` marks unsaved text, including freshly generated Rust.
+5. Press `3` to browse files or `Ctrl+P` to search commands. Reopen saved work with `epoxite open DIR`. Opening the original binary regenerates Rust. Epoxite chooses a separate output directory if the generated code differs from an existing saved library.
+
+### Finding a function in a stripped executable
+
+![Function results filtered to readable code with a preview of a byte hash](docs/screenshots/functions.png)
+
+Press `f` and use `Tab` to cycle through all, readable, register, partial and skipped ranges. Filter by name, address, role or status. Use `Ctrl+U` to clear the query. A leading `~` marks a suggested name. The original symbol or address stays visible below the results. A range without a matching definition may have no Rust preview.
+
+Back in the editor, `,` and `.` move between readable functions in address order. On wide screens, `g` toggles the list above Files. Pressing `3` gives Files the full right column.
 
 ## Choose a Rust view
 
@@ -68,18 +88,6 @@ Use a new output path for each export. A path ending in `.rs` creates a single f
 The generated count includes partial translations. Use `--app-only` to hide recognized runtime code. Unknown roles stay visible. A name such as `hash_bytes` describes an inferred operation. Types, ownership and control flow can also differ from the original source. For example, printable bytes alone cannot distinguish every `String` from a `Vec<u8>`.
 
 `epoxite verify` runs offline Cargo checks. Compilation checks Rust types and syntax. Compare outputs on representative inputs to check behavior. Inspect recovered code before running it and use Cargo only on trusted projects, since build scripts and procedural macros can run code.
-
-## First session
-
-Run `epoxite` for the launcher or `epoxite examples/add.o` to open a binary directly.
-
-| 1 · Binary | 2 · Rust | 3 · Files |
-| --- | --- | --- |
-| Inspect offsets, bits and hex. Press `v` for assembly when available. | Edit generated code, compare changes and bookmark lines. | Browse files, search folder contents and open saved work. |
-
-1. Press `Ctrl+P`, type `functions`, then press Enter. Choose a function and press Enter again. Navigation uses generated names, so some functions have no matching Rust definition.
-2. Press `2`, then `w` to edit Rust. Press Esc to return to normal mode, then `s` to save. Save before switching files.
-3. Reopen saved work with `epoxite open DIR`. Opening the original binary regenerates Rust. If the generated code differs from an existing saved library, Epoxite chooses a separate output directory.
 
 ## Machine code
 
@@ -117,9 +125,10 @@ Through 512 operations, this path emits individual Rust statements. Larger funct
 
 Run `epoxite config` to create the default configuration if missing and print its path. Open **Settings** in the launcher to edit it. Restart to apply saved changes. The default path is `~/.config/epoxite/config.toml`, honoring `XDG_CONFIG_HOME`.
 
-- Choose `terminal`, `midnight` or `paper`. The paper theme uses a light background and dark borders.
-- Set assembly and explorer widths with percentages. The Rust pane takes the remaining space. At 52–81 columns, binary and Rust share the screen and `3` opens Files. Smaller terminals show the focused pane.
-- Configure mouse input, line numbers, indentation, cache use and shortcut aliases.
+- The `terminal` and `midnight` themes use your terminal background. Choose `paper` for a light background. The interface supports truecolor and 256-color terminals. No icon font is required.
+- Under `[appearance]`, set `wrap = false` to disable line wrapping or `outline = false` to hide the readable list. The `z` and `g` keys toggle them during a session.
+- Set `assembly` and `explorer` percentages under `[layout]`. Rust takes the remaining width. When inspecting a binary at 90 columns and 10 rows or more, all three panes fit. At 62–89 columns, `3` swaps Binary for Files alongside Rust. Smaller windows show the focused pane.
+- Mouse input, line numbers, indentation, cache use and shortcut aliases are configurable.
 - Saved binary projects keep local paths, navigation state and optional analysis caches under `.epoxite/`. Saving pasted input stores a copy there. Keep private inputs and workspace metadata out of public commits.
 
 ## Command reference
@@ -227,7 +236,15 @@ Get addresses from `epoxite functions FILE`. On supported instructions, `--path-
 | Search commands / open a file | Ctrl+P / Ctrl+O |
 | Search the explorer folder / go to line or address | Ctrl+F / Ctrl+G |
 | Focus binary, Rust or explorer / cycle panes | 1, 2, 3 / Tab |
+| Browse functions / cycle recovery filters / clear query | `f` / Tab / Ctrl+U |
+| Select result / page through Rust preview | ↑ or ↓ / ← or → when the preview is visible |
+| Previous or next readable function / toggle readable list | `,` or `.` / `g` |
+| Switch between individual bits and the hex grid | `x` |
 | Switch between binary and assembly | v |
+| Toggle Rust line wrapping | `z` |
+| Keep or cancel a live Rust search | Enter / Esc |
+| Next or previous confirmed match in Rust | `n` / `N` |
+| Follow a function name in Rust | Enter |
 | Keyboard help in binary or Rust | ? |
 | Bookmark a Rust line / navigate backward or forward | b / [ or ] |
 | Toggle a panel fullscreen | !, @, # |
@@ -253,7 +270,12 @@ Get addresses from `epoxite functions FILE`. On supported instructions, `--path-
 
 The stripped application benchmark builds a Rust CLI, removes its symbols and recovers Rust. Only then does the test consult the unstripped executable to match addresses to the reference functions.
 
-On Gentoo AArch64, the engine shipped in v1.1a recovered **19 of 19 selected functions** and passed **38,915 comparisons**. The full executable contained 671 detected ranges, including runtime and library code. The [release notes](docs/releases/v1.1a.md) explain the coverage breakdown and limitations.
+| Build | Selected functions recovered | Comparisons passed | All detected ranges |
+| --- | ---: | ---: | ---: |
+| [v1.1b on Linux x86_64](docs/releases/v1.1b.md#validation) | 19 of 19 | 38,915 | 572 |
+| [v1.1a on Gentoo AArch64](docs/releases/v1.1a.md#validation) | 19 of 19 | 38,915 | 671 |
+
+The comparisons cover the selected functions. The full binaries also contain library and startup code. In the x86_64 build, 40 ranges produced readable Rust, 30 used register-level Rust, 278 were partial and 224 were skipped. The builds use different architectures and toolchains, so their range counts are not directly comparable.
 
 To repeat the checks on Linux, use Bash, a C compiler and linker, GNU strip, Rust and Cargo. Run these commands from the repository root. Tests create fresh directories under `~/Downloads`.
 

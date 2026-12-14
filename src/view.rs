@@ -1,65 +1,68 @@
 use super::*;
 use std::time::{Duration, Instant};
 pub(super) fn loading(path: &Path, stage: &str, t: Instant) -> io::Result<()> {
+    activity(&mut Renderer::new(), path, stage, t)
+}
+fn activity(renderer: &mut Renderer, path: &Path, stage: &str, t: Instant) -> io::Result<()> {
     let (w, h) = term::dimensions();
     let mut s = Screen::new(w, h);
-    let width = w.min(66);
+    if w < 30 || h < 8 {
+        s.put(0, 0, "Analyzing…", 231, None, w);
+        return renderer.draw(s);
+    }
+    let width = w.min(68);
     let x = (w - width) / 2;
-    let y = (h - 8) / 2;
-    s.frame(
-        Rect {
-            x,
-            y,
-            w: width,
-            h: 8,
-        },
-        "EPOXITE  1.1a",
-        true,
-    );
+    let y = (h - 8) / 2 + usize::from(w >= 54 && h >= 16) * 3;
+    let inner = width - 6;
+    chrome::masthead(&mut s, y, "1.1b");
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
     s.put(
         x + 3,
-        y + 2,
-        &path.file_name().unwrap_or_default().to_string_lossy(),
-        253,
-        None,
-        width - 6,
-    );
-    let elapsed = t.elapsed();
-    let i = (elapsed.as_millis() / 100) as usize;
-    let glyph = ["◐", "◓", "◑", "◒"][i % 4];
-    s.put(
-        x + 3,
-        y + 4,
-        &format!("{glyph}  {stage}   {:.1}s", elapsed.as_secs_f32()),
+        y + 1,
+        &chrome::middle(&file, inner),
         231,
         None,
-        width - 6,
+        inner,
     );
+    s.strong(x + 3, y + 1, inner);
+    let t = t.elapsed();
+    let count = (t.as_millis() / 100) as usize;
+    let elapsed = format!("{:.1}s", t.as_secs_f32());
+    let space = inner.saturating_sub(elapsed.len() + 2);
+    s.put(x + 3, y + 3, &chrome::clip(stage, space), 253, None, space);
     s.put(
-        x + 3,
-        y + 6,
-        "Static analysis  ·  Read only",
-        110,
+        x + 3 + inner - elapsed.len(),
+        y + 3,
+        &elapsed,
+        249,
         None,
-        width - 6,
+        elapsed.len(),
     );
-    Renderer::new().draw(s)
+    let last = inner - 4;
+    let p = last - (count % (last * 2)).abs_diff(last);
+    s.put(x + 3, y + 4, &"─".repeat(inner), 243, None, inner);
+    s.put(x + 3 + p, y + 4, "━━━━", 116, None, 4);
+    s.put(x + 3, y + 6, "Read-only analysis", 247, None, inner);
+    renderer.draw(s)
 }
 pub(super) fn generate(b: &BinaryInfo) -> io::Result<crate::lift::Output> {
     let start = Instant::now();
-    let stage = format!("Generating and checking Rust • {} ranges", b.funcs.len());
-    loading(&b.path, &stage, start)?;
+    let stage = format!("Recovering Rust · {}", chrome::range_count(b.funcs.len()));
+    let mut renderer = Renderer::new();
+    activity(&mut renderer, &b.path, &stage, start)?;
     std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn_scoped(scope, move || {
-                let _ = tx.send(crate::lift::recover(b,false));
+                let _ = tx.send(crate::lift::recover(b, false));
             })?;
         let result = loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(v) => break v,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => loading(&b.path, &stage, start)?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    activity(&mut renderer, &b.path, &stage, start)?
+                }
                 Err(_) => break Err(io::Error::other("Recovery worker stopped")),
             }
         };
