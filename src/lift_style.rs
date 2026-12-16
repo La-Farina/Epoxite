@@ -472,7 +472,7 @@ pub(crate) fn save(b: &BinaryInfo, dest: &Path, view: &Rendered, report: &str) -
         fs::write(stage.join("Cargo.toml"),"[package]\nname = \"epoxite_recovered\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n")?;
         fs::write(stage.join("analysis/names.tsv"), &view.names)?;
         fs::write(stage.join("analysis/coverage.tsv"), report)?;
-        fs::write(stage.join("README.md"),format!("# Recovered Rust\n\nEpoxite 1.1b, {}. The function list for this export is in `analysis/names.tsv`. Coverage describes the analyzed input before any single-function selection. Names, widths, possible tags and record layouts are inferred. Review code and compare behavior before running it. Run `cargo check --offline` to check the code.\n",b.arch))?;
+        fs::write(stage.join("README.md"),format!("# Recovered Rust\n\nEpoxite {}, {}. The function list for this export is in `analysis/names.tsv`. Coverage describes the analyzed input before any single-function selection. Names, widths, possible tags and record layouts are inferred. Review code and compare behavior before running it. Run `cargo check --offline` to check the code.\n",crate::VERSION,b.arch))?;
         if dest.symlink_metadata().is_ok() {
             return Err(io::Error::other("Output path is already in use"));
         }

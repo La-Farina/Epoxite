@@ -5,6 +5,9 @@ pub const INK: u8 = 231;
 pub const FAINT: u8 = 245;
 pub const ACCENT: u8 = 121;
 pub const WARM: u8 = 221;
+pub const HEADING: u8 = 147;
+pub const MARKER: u8 = 203;
+pub const RULE: u8 = 250;
 pub fn range_count(n: usize) -> String {
     if n == 1 {
         "1 range".to_string()
@@ -53,6 +56,14 @@ pub fn gutter(lines: usize, width: usize, enabled: bool) -> usize {
         lines.to_string().len().max(3) + 2
     }
 }
+// Short footer groups use the same two-column gaps as the picker.
+// Count cells, not UTF-8 bytes, for keys such as ↑↓.
+pub fn hint_width(pairs: &[(&str, &str)]) -> usize {
+    let labels: usize = pairs.iter().map(|(key, text)| {
+        key.chars().count() + 1 + text.chars().count()
+    }).sum();
+    labels + 2 * pairs.len().saturating_sub(1)
+}
 pub fn keys(s: &mut Screen, x: usize, y: usize, limit: usize, pairs: &[(&str, &str)]) {
     let mut at = x;
     for &(k, label) in pairs {
@@ -61,7 +72,13 @@ pub fn keys(s: &mut Screen, x: usize, y: usize, limit: usize, pairs: &[(&str, &s
         if at + n + 1 + m > x + limit {
             continue;
         }
-        s.put(at, y, k, ACCENT, None, n);
+        let key = match k {
+            "q" | "d" | "y" | "/" => MARKER,
+            "Esc" => HEADING,
+            _ => ACCENT,
+        };
+        s.put(at, y, k, key, None, n);
+        s.strong(at, y, n);
         s.put(at + n + 1, y, label, 247, None, m);
         at += n + m + if limit > 90 { 4 } else { 3 };
     }
@@ -339,39 +356,23 @@ impl App {
             } else {
                 "Quit Epoxite?".into()
             };
-            let hints = if delete {
-                "y delete  Esc cancel"
-            } else if w < 78 {
-                "s save  d drop  Esc back"
-            } else {
-                "s save & quit    d discard    Esc cancel"
+            let hints: &[(&str, &str)] = match (delete, w) {
+                (true, ..=55) => &[("y", "Yes"), ("Esc", "No")],
+                (true, _) => &[("y", "delete"), ("Esc", "cancel")],
+                (_, ..=55) => &[("s", "Save"), ("d", "Drop"), ("Esc", "No")],
+                (_, 56..=77) => &[("s", "save"), ("d", "drop"), ("Esc", "back")],
+                _ => &[("s", "save & quit"), ("d", "discard"), ("Esc", "cancel")],
             };
+            let width = hint_width(hints);
+            let tint = if delete { MARKER } else { WARM };
             if w < 56 {
                 let question = if delete { "Delete?" } else { "Quit?" };
-                s.put(1, y, question, if delete { 203 } else { WARM }, None, 7);
-                s.put(
-                    9,
-                    y,
-                    if delete {
-                        "y Yes  Esc No"
-                    } else {
-                        "s Save d Drop Esc No"
-                    },
-                    INK,
-                    None,
-                    w - 9,
-                );
+                s.put(1, y, question, tint, None, 7);
+                keys(s, 9, y, width.min(w.saturating_sub(9)), hints);
             } else {
-                let n = room.saturating_sub(hints.len() + 2);
-                s.put(
-                    1,
-                    y,
-                    &clip(&message, n),
-                    if delete { 203 } else { WARM },
-                    None,
-                    n,
-                );
-                s.put(w - hints.len() - 1, y, hints, 252, None, hints.len());
+                let n = room.saturating_sub(width + 2);
+                s.put(1, y, &clip(&message, n), tint, None, n);
+                keys(s, w - width - 1, y, width, hints);
             }
             return;
         }
@@ -401,19 +402,20 @@ impl App {
         }
         let write = self.mode == Mode::Write;
         let mut end = w - 1;
-        let hints = if write {
-            "Esc  Normal"
+        let hints: &[(&str, &str)] = if write {
+            &[("Esc", "Normal")]
         } else if self.ui.search.active() && self.focus == Pane::Rust {
-            "n/N  Next/prev   Esc  Clear"
+            &[("n/N", "Next/prev"), ("Esc", "Clear")]
         } else if self.full.is_some() {
-            "Esc  Restore"
+            &[("Esc", "Restore")]
         } else if self.focus == Pane::Files {
-            "Enter  Open    /  Filter"
+            &[("Enter", "Open"), ("/", "Filter")]
         } else if w >= 88 {
-            "Ctrl+P  Commands    ?  Help"
+            &[("Ctrl+P", "Commands"), ("?", "Help")]
         } else {
-            "?  Help"
+            &[("?", "Help")]
         };
+        let width = hint_width(hints);
         let info = if write {
             "-- INSERT --"
         } else if self.status.is_empty() {
@@ -426,9 +428,9 @@ impl App {
             || info.contains("No match")
             || info.contains("not found")
             || info.contains("Save ");
-        if w > hints.len() + 23 && (!warning || info.chars().count() + hints.len() + 5 < w) {
-            end -= hints.len();
-            s.put(end, y, hints, 247, None, hints.len());
+        if w > width + 23 && (!warning || info.chars().count() + width + 5 < w) {
+            end -= width;
+            keys(s, end, y, width, hints);
             end -= 3;
         }
         let room = end.saturating_sub(1);
@@ -805,7 +807,7 @@ impl App {
                             rect.x + 1,
                             py,
                             marker,
-                            if picked || current { ACCENT } else { fg },
+                            if picked { MARKER } else if current { ACCENT } else { fg },
                             None,
                             1,
                         );
@@ -910,39 +912,82 @@ mod interface_tests {
     }
 }
 
-// Seven rows of half blocks keep the start screen independent of icon fonts.
+// These glyphs each occupy one terminal cell. All rows share a single origin.
+pub(crate) const LOGO_WIDTH: usize = 67;
+const LOGO: [&str; 11] = [
+    " ██████████                                 ███   █████",
+    "░░███░░░░░█                                ░░░   ░░███",
+    " ░███  █ ░  ████████   ██████  █████ █████ ████  ███████    ██████",
+    " ░██████   ░░███░░███ ███░░███░░███ ░░███ ░░███ ░░░███░    ███░░███",
+    " ░███░░█    ░███ ░███░███ ░███ ░░░█████░   ░███   ░███    ░███████",
+    " ░███ ░   █ ░███ ░███░███ ░███  ███░░░███  ░███   ░███ ███░███░░░",
+    " ██████████ ░███████ ░░██████  █████ █████ █████  ░░█████ ░░██████",
+    "░░░░░░░░░░  ░███░░░   ░░░░░░  ░░░░░ ░░░░░ ░░░░░    ░░░░░   ░░░░░░",
+    "            ░███",
+    "            █████",
+    "           ░░░░░",
+];
+
+// The first menu prompt or filename is drawn one row below this anchor.
+// Keep the full mark when it fits, then add the caption and breathing room.
+pub(crate) fn masthead_y(w: usize, h: usize, body: usize) -> usize {
+    let spare = h.saturating_sub(body);
+    if w >= LOGO_WIDTH && spare + 1 >= LOGO.len() {
+        spare.min((spare + LOGO.len() + 2) / 2)
+    } else {
+        spare / 2
+    }
+}
+
 pub(crate) fn masthead(s: &mut Screen, y: usize, version: &str) {
-    let name = format!("EPOXITE  {version}");
-    if s.width < 54 || y < 6 {
-        let at = s.width.saturating_sub(name.len()) / 2;
-        s.put(at, y, &name, ACCENT, None, name.len());
-        s.strong(at, y, 7);
+    if s.width < LOGO_WIDTH || y + 1 < LOGO.len() {
+        let title = "Epoxite";
+        let suffix = format!("  {version}");
+        let at = s.width.saturating_sub(title.len() + suffix.len()) / 2;
+        s.logo_row(at, y, title, title.len());
+        s.put(at + title.len(), y, &suffix, 247, None, suffix.len());
         return;
     }
-    let glyphs: [[u8; 7]; 7] = [
-        [31, 16, 16, 30, 16, 16, 31],
-        [30, 17, 17, 30, 16, 16, 16],
-        [14, 17, 17, 17, 17, 17, 14],
-        [17, 17, 10, 4, 10, 17, 17],
-        [31, 4, 4, 4, 4, 4, 31],
-        [31, 4, 4, 4, 4, 4, 4],
-        [31, 16, 16, 30, 16, 16, 31],
-    ];
-    let x = (s.width - 47) / 2;
-    for (n, rows) in glyphs.iter().enumerate() {
-        let color = [183, 183, 147, 147, 111, 117, 116][n];
-        for i in 0..4 {
-            let glyph: String = (0..5)
-                .rev()
-                .map(|b| {
-                    let top = (rows[i * 2] >> b) & 1;
-                    let low = (rows.get(i * 2 + 1).copied().unwrap_or(0) >> b) & 1;
-                    [' ', '▀', '▄', '█'][(top + 2 * low) as usize]
-                })
-                .collect();
-            s.put(x + n * 7, y - 6 + i, &glyph, color, None, 5)
+    let left = (s.width - LOGO_WIDTH) / 2;
+    let top = y.saturating_sub(LOGO.len() + 2);
+    for (i, row) in LOGO.iter().enumerate() {
+        s.logo_row(left, top + i, row, LOGO_WIDTH);
+    }
+    if y >= LOGO.len() {
+        let line = (top + LOGO.len() + 1).min(y);
+        let tag = format!("v{version}");
+        let parts = [("Binary", ACCENT), (" to ", 247), ("Rust", HEADING),
+                     ("   /   ", MARKER), (tag.as_str(), 252)];
+        let len = parts.iter().map(|(text, _)| text.len()).sum::<usize>();
+        let mut at = s.width.saturating_sub(len) / 2;
+        for (text, color) in parts {
+            s.put(at, line, text, color, None, text.len());
+            if color == ACCENT || color == HEADING {
+                s.strong(at, line, text.len());
+            }
+            at += text.len();
         }
     }
-    let sub = format!("Binary to Rust   /   v{version}");
-    s.put((s.width - sub.len()) / 2, y - 1, &sub, 247, None, sub.len());
+}
+
+#[cfg(test)]
+mod masthead_checks {
+    use super::*;
+    #[test]
+    fn exact_art_and_centering() {
+        assert_eq!(LOGO.iter().map(|r| r.chars().count()).max(), Some(LOGO_WIDTH));
+        for w in [67, 68, 80, 107, 160] {
+            for y in 10..=18 {
+                let mut screen = Screen::new(w, y + 2);
+                screen.put(0, y + 1, "prompt", 231, None, 6);
+                masthead(&mut screen, y, crate::VERSION);
+                let top = y.saturating_sub(13);
+                for (i, row) in LOGO.iter().enumerate() {
+                    let expected = format!("{}{row}", " ".repeat((w - LOGO_WIDTH) / 2));
+                    assert_eq!(screen.row_text(top + i).trim_end(), expected);
+                }
+                assert!(screen.row_text(y + 1).starts_with("prompt"));
+            }
+        }
+    }
 }

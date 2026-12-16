@@ -74,7 +74,7 @@ impl App {
                 .unwrap_or_else(|| f.name.clone());
             let current = i == self.func_index;
             if current {
-                s.put(r.x + 1, line, "▎", ACCENT, None, 1)
+                s.put(r.x + 1, line, "▎", chrome::MARKER, None, 1)
             }
             let mut size = r.w - 5;
             let addr = format!("{:x}", f.address);

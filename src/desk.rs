@@ -10,7 +10,7 @@ mod picker;
 mod navigator;
 const DEFAULT: &str = r#"[appearance]
 theme = "terminal"
-accent = 117
+accent = 220
 mouse = true
 line_numbers = true
 wrap = true
@@ -60,7 +60,7 @@ pub(super) fn args() -> Result<Vec<String>, String> {
     };
     let path = || a.get(1).map(Path::new).ok_or("Missing path".to_string());
     match cmd.as_str() {
-        "--version" | "-V" => println!("Epoxite 1.1b"),
+        "--version" | "-V" => println!("Epoxite {}", crate::VERSION),
         "themes" => println!("midnight  paper  terminal"),
         "config" => {
             fs::create_dir_all(config()).map_err(|e| e.to_string())?;
@@ -171,7 +171,7 @@ impl Desk {
     pub fn new(home: bool) -> Self {
         let mut d = Self {
             theme: "terminal".into(),
-            accent: 117,
+            accent: 220,
             tab: 4,
             indent: true,
             numbers: true,
@@ -262,12 +262,12 @@ fn declaration(s: &str) -> Option<&str> {
     Some(l.strip_prefix("fn ")?.split(['(', '<', ' ']).next()?)
 }
 fn identity(b: &BinaryInfo) -> String {
-    identity_for(b, "1.1b")
+    identity_for(b, env!("CARGO_PKG_VERSION"))
 }
 fn same_session(b: &BinaryInfo, key: &str) -> bool {
     // The local 1.1c preview also used this cursor and bookmark format. Keep generated-code
     // caches version-specific so that a new release always recomputes them.
-    ["1.1b", "1.1c", "1.1a", "1.0h"].iter().any(|v| identity_for(b, v) == key)
+    [env!("CARGO_PKG_VERSION"), "1.1b", "1.1c", "1.1a", "1.0h"].iter().any(|v| identity_for(b, v) == key)
 }
 fn identity_for(b: &BinaryInfo, version: &str) -> String {
     let mut h = DefaultHasher::new();
@@ -1306,7 +1306,8 @@ mod tests {
     #[test]
     fn previous_sessions_only_match_the_same_input() {
         let mut b = BinaryInfo::open(Path::new("examples/add.raw"), Some("x86_64"), 0).unwrap();
-        for v in ["1.1c", "1.1a", "1.0h"] {
+        assert!(same_session(&b, &identity(&b)));
+        for v in ["1.1b", "1.1c", "1.1a", "1.0h"] {
             let key = identity_for(&b, v);
             assert!(same_session(&b, &key));
             assert_ne!(key, identity(&b));
@@ -1327,6 +1328,26 @@ mod tests {
 mod screen_checks {
     use super::*;
     #[test]
+    fn welcome_keeps_the_actions_and_footer() {
+        let mut app = App::new(&Options::default()).unwrap();
+        app.ui = Desk::default();
+        app.ui.menu("Welcome", HOME);
+        for w in [54, 66, 67, 77, 78, 80, 114] {
+            for h in 16..=36 {
+                let s = app.canvas(w, h);
+                let rows = (0..h).map(|i| s.row_text(i)).collect::<Vec<_>>().join("\n");
+                let large = w >= 67 && h >= 24;
+                assert_eq!(rows.contains("██████████"), large, "{w}x{h}");
+                assert_eq!(rows.contains("Epoxite  1.1c"), !large, "{w}x{h}");
+                for item in HOME.lines() {
+                    let action = item.split("   ").next().unwrap();
+                    assert!(rows.contains(action), "{w}x{h} missing {action}");
+                }
+                assert!(rows.contains("Type to filter actions") && rows.contains("Enter"));
+            }
+        }
+    }
+    #[test]
     fn picker_adapts_to_short_and_narrow_terminals() {
         let mut app = App::new(&Options::default()).unwrap();
         app.ui = Desk::default();
@@ -1343,7 +1364,13 @@ mod screen_checks {
                     }
                     let s = app.canvas(w, h);
                     let rows = (0..h).map(|row| s.row_text(row)).collect::<Vec<_>>().join("\n");
-                    let label = if title=="Welcome" && w>=54 && h>=17 {"Binary to Rust   /   v1.1b"} else if title=="Welcome" {"EPOXITE"}else{title};
+                    let label = if title == "Welcome" && w >= chrome::LOGO_WIDTH && h >= 21 {
+                        "Binary to Rust   /   v1.1c"
+                    } else if title == "Welcome" {
+                        "Epoxite  1.1c"
+                    } else {
+                        title
+                    };
                     assert!(rows.contains(label), "{title} at {w}x{h}");
                     assert!(rows.contains("▎") && rows.contains("add") && rows.contains("Enter"), "{rows}");
                     assert_eq!(app.ui.matches(), vec![0]);

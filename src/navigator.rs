@@ -366,7 +366,7 @@ impl App {
                 title.len(),
             )
         }
-        s.put(x, y + 1, "/", ACCENT, None, 1);
+        s.put(x, y + 1, "/", chrome::MARKER, None, 1);
         if u.query.is_empty() {
             s.put(
                 x + 2,
@@ -401,8 +401,8 @@ impl App {
             if labels.len() == 1 && room > 27 {
                 s.put(x + room - 10, y + 3, "Tab Filter", FAINT, None, 10)
             }
-            s.put(x, y + 4, &"─".repeat(room), 244, None, room);
-            s.put(x, last - 3, &"─".repeat(room), 244, None, room);
+            s.put(x, y + 4, &"─".repeat(room), chrome::RULE, None, room);
+            s.put(x, last - 3, &"─".repeat(room), chrome::RULE, None, room);
         } else {
             s.put(
                 x,
@@ -452,7 +452,7 @@ impl App {
             let chosen = slot == u.pick;
             let (kind, _, _) = u.stats.get(f.address);
             if chosen {
-                s.put(x, line, "▎", ACCENT, None, 1)
+                s.put(x, line, "▎", chrome::MARKER, None, 1)
             } else if id == self.func_index {
                 s.put(x, line, "•", FAINT, None, 1)
             }

@@ -34,14 +34,17 @@ impl Desk {
         })
         .min(w);
         let half = if dual { 36 } else { width };
-        let first = if self.ask {
+        // At 80x24 keep all nine actions and the entire 11-row logo.
+        // Drop the upper rule and bottom margin before hiding any actions.
+        let tight = home && w >= chrome::LOGO_WIDTH && (24..27).contains(&h);
+        let first = if self.ask || tight {
             3
         } else if h >= 12 {
             4
         } else {
             2
         };
-        let footer = if h >= 12 { 3 } else { 2 };
+        let footer = if h >= 12 && !tight { 3 } else { 2 };
         let count = if self.query.is_empty() || home {
             self.list.len()
         } else {
@@ -55,7 +58,11 @@ impl Desk {
                 .min(h)
         };
         let x = (w - width) / 2;
-        let y = (h - height) / 2 + usize::from(home && w >= 54 && h >= height + 7) * 3;
+        let y = if home {
+            chrome::masthead_y(w, h, height)
+        } else {
+            (h - height) / 2
+        };
         let rows = height.saturating_sub(first + footer).max(1);
         Menu {
             rect: Rect {
@@ -72,7 +79,7 @@ impl Desk {
                 .min(count.saturating_sub(rows)),
             split: dual.then_some(x + half),
             left: half.saturating_sub(4),
-            bottom: y + height - 2,
+            bottom: y + height - 2 + usize::from(tight),
         }
     }
     pub(super) fn page_size(&self) -> usize {
@@ -107,10 +114,10 @@ impl Desk {
         let w = m.rect.x + m.rect.w - x - 2;
         let top = m.first;
         for y in top - 1..m.bottom - 1 {
-            s.put(divide, y, "│", 243, None, 1)
+            s.put(divide, y, "│", chrome::RULE, None, 1)
         }
         if self.recent_paths.is_empty() {
-            s.put(x, top - 1, "Quick keys", 116, None, w);
+            s.put(x, top - 1, "Quick keys", chrome::HEADING, None, w);
             s.strong(x, top - 1, 10);
             for (i, (k, v)) in [
                 ("Ctrl+O", "Open a file"),
@@ -126,7 +133,7 @@ impl Desk {
             }
             return;
         }
-        s.put(x, top - 1, "Recent files", 116, None, w);
+        s.put(x, top - 1, "Recent files", chrome::HEADING, None, w);
         s.strong(x, top - 1, 12);
         for (i, path) in self.recent_paths.iter().take(4).enumerate() {
             let file = Path::new(path);
@@ -138,6 +145,7 @@ impl Desk {
                 .to_string();
             let y = top + 2 * i;
             s.put(x, y, &(i + 1).to_string(), ACCENT, None, 1);
+            s.strong(x, y, 1);
             s.put(x + 3, y, &middle(&name, w - 3), 252, None, w - 3);
             s.put(x + 3, y + 1, &tail(&folder, w - 3), 245, None, w - 3);
         }
@@ -176,7 +184,7 @@ impl App {
             None,
         );
         if home {
-            chrome::masthead(s, y, "1.1b")
+            chrome::masthead(s, y, crate::VERSION)
         } else {
             s.frame(r, caption, false);
             let len = caption.chars().count().min(r.w.saturating_sub(6));
@@ -192,6 +200,7 @@ impl App {
                 None,
                 inner,
             );
+            s.put(x, y + 2, "›", chrome::MARKER, None, 1);
             s.put(x, y + 4, &clip(hint(&u.title), inner), FAINT, None, inner);
             keys(
                 s,
@@ -218,7 +227,7 @@ impl App {
         } else {
             ""
         };
-        s.put(x, y + 1, "/", ACCENT, None, 1);
+        s.put(x, y + 1, "/", chrome::MARKER, None, 1);
         if u.query.is_empty() {
             s.put(
                 x + 2,
@@ -242,26 +251,26 @@ impl App {
             x + inner - progress.len(),
             y + 1,
             &progress,
-            FAINT,
+            WARM,
             None,
             progress.len(),
         );
-        let regular = m.first == y + 4;
-        if regular {
-            s.put(x, y + 2, &"─".repeat(inner), 244, None, inner);
-            {
-                let sub = match u.title.as_str() {
-                    "Welcome" => "Start",
-                    "Commands" => "Actions",
-                    "Keyboard shortcuts" => "Key          Action",
-                    "Recent files" | "Tabs" => "Path",
-                    "Recovery details" => "Coverage report",
-                    _ => "Results",
-                };
-                s.put(x, y + 3, sub, if home { 116 } else { FAINT }, None, m.left);
-                if home {
-                    s.strong(x, y + 3, sub.len())
-                }
+        let headings = m.first >= y + 3;
+        if m.first == y + 4 {
+            s.put(x, y + 2, &"─".repeat(inner), chrome::RULE, None, inner);
+        }
+        if headings {
+            let sub = match u.title.as_str() {
+                "Welcome" => "Start",
+                "Commands" => "Actions",
+                "Keyboard shortcuts" => "Key          Action",
+                "Recent files" | "Tabs" => "Path",
+                "Recovery details" => "Coverage report",
+                _ => "Results",
+            };
+            s.put(x, m.first - 1, sub, chrome::HEADING, None, m.left);
+            if home {
+                s.strong(x, m.first - 1, sub.len())
             }
         }
         if let Some(split) = m.split {
@@ -283,7 +292,7 @@ impl App {
             let fg = if selected { ACCENT } else { 252 };
             let text = &u.list[i];
             if selected {
-                s.put(x, at, "▎", ACCENT, None, 1)
+                s.put(x, at, "▎", chrome::MARKER, None, 1)
             }
             let space = m.left - 2;
             if home || u.title == "Commands" {
@@ -293,7 +302,7 @@ impl App {
                         x + m.left - hotkey.len(),
                         at,
                         hotkey,
-                        if selected { INK } else { FAINT },
+                        if selected { WARM } else { FAINT },
                         None,
                         hotkey.len(),
                     )
@@ -324,8 +333,8 @@ impl App {
                 s.put(x + 2, at, &value, fg, None, space);
             }
         }
-        if regular {
-            s.put(x, m.bottom - 1, &"─".repeat(inner), 244, None, inner)
+        if headings {
+            s.put(x, m.bottom - 1, &"─".repeat(inner), chrome::RULE, None, inner)
         }
         if inner < 37 {
             s.put(x, m.bottom, "↑↓ Move  Enter  Esc", ACCENT, None, inner)

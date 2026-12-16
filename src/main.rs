@@ -138,10 +138,12 @@ struct Options {
     path_bounds_at: Option<u64>,
     stack_map_at: Option<u64>,
 }
+const VERSION: &str = "1.1c";
+
 fn usage() {
     println!("Machine code: epoxite FILE.raw | --hex '89 f8 01 f0 c3' | --bits '10001001 ...'\n  Optional --raw aarch64|x86_64|x86 and --base 0x1000. Text files use .hex or .bits.\n  Raw architecture guesses use return bytes and can be wrong.");
-    println!("Epoxite 1.1b | inspect, coverage, lift, functions, symbols, strings, decompile FILE [-o DIR], open PATH, verify DIR, config, themes, doctor\nCtrl+P commands / ? help / f functions / , . readable / x hex / Tab pane / Ctrl+O open / Ctrl+G jump");
-    println!("Epoxite 1.1b — dependency-free terminal binary inspector / Rust editor\n\n\
+    println!("Epoxite {VERSION} | inspect, coverage, lift, functions, symbols, strings, decompile FILE [-o DIR], open PATH, verify DIR, config, themes, doctor\nCtrl+P commands / ? help / f functions / , . readable / x hex / Tab pane / Ctrl+O open / Ctrl+G jump");
+    println!("Epoxite {VERSION} — dependency-free terminal binary inspector / Rust editor\n\n\
 Usage: epoxite [FILE] [OPTIONS]\n\n\
   FILE                 ELF executable, raw binary, PE/Mach-O or text file\n\
   --raw ARCH           Treat FILE as machine code (x86_64, aarch64, x86)\n\

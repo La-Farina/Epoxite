@@ -138,6 +138,12 @@ impl Drop for Terminal {
     }
 }
 
+// Only logo cells use the foreground byte as the green channel of a
+// yellow-to-red ramp. Regular foreground bytes remain palette indices.
+const LOGO_INK: u8 = 4;
+const PAPER: u8 = 8;
+const CUSTOM_FG: u8 = 16;
+const CUSTOM_BG: u8 = 32;
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Cell { c: char, fg: u8, bg: Option<u8>, attr:u8 }
 
@@ -169,6 +175,15 @@ impl Screen {
         for (i, c) in text.chars().take(limit).enumerate() {
             let c = if c == '\t' { ' ' } else if c.is_control() { '?' } else { c };
             self.set(x + i, y, Cell { c, fg, bg, attr:0 });
+        }
+    }
+    pub(crate) fn logo_row(&mut self, x: usize, y: usize, text: &str, width: usize) {
+        let span = width.saturating_sub(1).max(1);
+        for (i, c) in text.chars().take(width).enumerate() {
+            if c != ' ' {
+                let green = (255 - (255 * i + span / 2) / span) as u8;
+                self.set(x + i, y, Cell { c, fg: green, bg: None, attr: LOGO_INK });
+            }
         }
     }
     pub fn highlight(&mut self, x: usize, y: usize, fg: u8, bg: u8) {
@@ -212,23 +227,32 @@ impl Screen {
             if !"─│╭╮╰╯━┃┏┓┗┛".contains(c.c){c.fg=242}
         }
     }
-    pub fn theme(&mut self, theme:&str, accent:u8){
+    pub fn theme(&mut self, theme: &str, accent: u8) {
+        // Old generated configs used 117 or 121. Treat those as defaults
+        // without rewriting anyone's config. Other choices are ANSI indices.
+        let paper = theme == "paper";
+        let custom = !paper && !matches!(accent, 117 | 121 | 220);
         for c in &mut self.cells {
-            if c.bg==Some(121) {
-                // Inverted mode labels need contrast even with a custom accent.
-                c.bg=Some(if theme=="paper" {24} else {accent});
-                c.fg=if theme=="paper" || matches!(accent,0..=6|16..=31|52..=61|88..=96|232..=242){231}else{232};
+            if paper && c.bg.is_none() {
+                c.attr |= PAPER;
+                c.bg = Some(255);
+            }
+            if c.attr & LOGO_INK != 0 {
                 continue;
             }
-            if c.bg.is_some(){continue}
-            // Midnight is the old default. Its palette now uses the terminal background.
-            if theme=="paper" {
-                c.bg=Some(255);
-                c.fg=match c.fg {121|117|116=>24,180|221=>130,108|151=>28,110|111|109=>25,181|183=>90,203=>124,242|243|244|245|246|247=>241,_=>234};
-            }else{
-                if c.fg==121 {c.fg=accent}
-                else if c.fg==108 && theme=="midnight" {c.fg=109}
-                else if c.fg==181 && theme=="terminal"{c.fg=183}
+            if custom && c.bg == Some(121) {
+                c.bg = Some(accent);
+                c.attr |= CUSTOM_BG;
+                c.fg = if matches!(accent, 0..=6 | 16..=31 | 52..=61 | 88..=96 | 232..=242) {
+                    231
+                } else {
+                    232
+                };
+            } else if custom && c.fg == 121 {
+                c.fg = accent;
+                c.attr |= CUSTOM_FG;
+            } else if c.fg == 108 && theme == "midnight" {
+                c.fg = 109;
             }
         }
     }
@@ -238,36 +262,38 @@ impl Screen {
     }
     #[cfg(test)]
     fn ansi_row(cells:&[Cell], line:&mut String){ Self::paint_row(cells,line,false) }
-    fn paint_row(cells: &[Cell], line: &mut String, rgb:bool) {
-        use std::fmt::Write as _;
+    fn paint_row(cells: &[Cell], line: &mut String, rgb: bool) {
         let mut style = None;
-        let mut attr=0;
+        let mut attr = 0;
         for c in cells {
-            if attr!=c.attr {
-                if attr&1 != c.attr&1 {line.push_str(if c.attr&1!=0 {"\x1b[1m"}else{"\x1b[22m"})}
-                if attr&2 != c.attr&2 {line.push_str(if c.attr&2!=0 {"\x1b[3m"}else{"\x1b[23m"})}
-                attr=c.attr;
+            if (attr ^ c.attr) & 1 != 0 {
+                line.push_str(if c.attr & 1 != 0 { "\x1b[1m" } else { "\x1b[22m" });
             }
-            if style != Some((c.fg, c.bg)) {
-                if rgb {
-                    fn channel(line:&mut String,layer:u8,index:u8){
-                        if let Some(hex)=palette(index){
-                            let (r,g,b)=(hex>>16,(hex>>8)&255,hex&255);
-                            write!(line,"{layer};2;{r};{g};{b}").unwrap();
-                        } else {write!(line,"{layer};5;{index}").unwrap();}
-                    }
-                    line.push_str("\x1b[");
-                    channel(line,38,c.fg);
-                    line.push(';');
-                    if let Some(bg)=c.bg{channel(line,48,bg)}else{line.push_str("49")}
-                    line.push('m')
-                }else{
-                    match c.bg {
-                        Some(bg) => write!(line, "\x1b[38;5;{};48;5;{}m", c.fg, bg),
-                        None => write!(line, "\x1b[38;5;{};49m", c.fg),
-                    }.expect("writing to a String");
+            if (attr ^ c.attr) & 2 != 0 {
+                line.push_str(if c.attr & 2 != 0 { "\x1b[3m" } else { "\x1b[23m" });
+            }
+            attr = c.attr;
+            let next = (c.fg, c.bg, c.attr & !3);
+            if style != Some(next) {
+                let paper = c.attr & PAPER != 0;
+                let fg = if c.attr & LOGO_INK != 0 {
+                    Some(gradient(c.fg, paper))
+                } else if c.attr & CUSTOM_FG != 0 {
+                    None
+                } else {
+                    palette(c.fg, paper)
+                };
+                line.push_str("\x1b[");
+                channel(line, 38, c.fg, fg, rgb);
+                line.push(';');
+                if let Some(bg) = c.bg {
+                    let fill = if c.attr & CUSTOM_BG != 0 { None } else { palette(bg, false) };
+                    channel(line, 48, bg, fill, rgb);
+                } else {
+                    line.push_str("49");
                 }
-                style = Some((c.fg, c.bg));
+                line.push('m');
+                style = Some(next);
             }
             line.push(c.c);
         }
@@ -275,20 +301,85 @@ impl Screen {
     }
 }
 
-// One palette for source text, the picker and the mode line. The underlying
-// terminal canvas stays on ANSI 49. Other terminals use the 256-colour indices.
-fn palette(i:u8)->Option<u32>{
-    Some(match i{
-        231=>0xf2f4ff, 232=>0x101521, 235=>0x1c2438, 237=>0x29354d,
-        242=>0x465269, 243=>0x586884, 244=>0x697b99, 245=>0x7889a7,
-        246=>0x8795b2,247=>0x94a2bc,249=>0xa2b0cd,250=>0xb3bed6,
-        252=>0xc2cce2,253=>0xd5dcf2,108=>0x8997af,109=>0x85a4ba,
-        110=>0x80b6d9,111=>0x88adff,117=>0x91caff,116=>0x7ad5ca,
-        140=>0xad91e6,147=>0xabb9ff,153=>0xa6c8ff,151=>0xb4db92,
-        180=>0xffab7b,181|183=>0xc79afa,203=>0xff828f,221=>0xf4c678,
-        215=>0xf1a58b, 218=>0xf5ace4, _=>return None,
+// One pair per role. The second value is the xterm-256 equivalent.
+// Resolve on style changes, including frames drawn before the editor starts.
+type Swatch = (u32, u8);
+
+fn channel(line: &mut String, layer: u8, raw: u8, color: Option<Swatch>, rgb: bool) {
+    use std::fmt::Write as _;
+    match color {
+        Some((hex, _)) if rgb => {
+            let (r, g, b) = (hex >> 16, (hex >> 8) & 255, hex & 255);
+            write!(line, "{layer};2;{r};{g};{b}").unwrap();
+        }
+        _ => {
+            let index = color.map_or(raw, |(_, ansi)| ansi);
+            write!(line, "{layer};5;{index}").unwrap();
+        }
+    }
+}
+
+fn gradient(green: u8, paper: bool) -> Swatch {
+    let (base, steps, rgb) = if paper {
+        (124, 2, 0xae0000 | (u32::from(green / 2) << 8))
+    } else {
+        (196, 5, 0xff0000 | (u32::from(green) << 8))
+    };
+    (rgb, base + 6 * ((u16::from(green) * steps + 127) / 255) as u8)
+}
+
+fn palette(role: u8, paper: bool) -> Option<Swatch> {
+    if paper {
+        // Paper changes the canvas and its ink. Badges retain their own
+        // high-contrast ink and fill, just as on the terminal canvas.
+        return Some(match role {
+            111 | 121 | 221 => (0x875000, 94),
+            110 | 116 | 117 | 140 | 147 | 180 | 215 => (0xa23e08, 130),
+            181 | 183 | 203 | 218 => (0xad2420, 124),
+            151 => (0x754622, 94),
+            108 | 109 | 244..=247 => (0x75614f, 240),
+            242 | 243 => (0xa59280, 246),
+            _ => (0x302119, 234),
+        });
+    }
+    Some(match role {
+        // Frames, mode line, guides, secondary text and code.
+        231 => (0xffffff, 231),
+        232 => (0x1b120d, 232),
+        235 => (0x2a211b, 235),
+        237 => (0x4a3628, 237),
+        242 => (0x674e3d, 240),
+        243 => (0x87705d, 243),
+        244 => (0xa28b76, 245),
+        245 => (0xb59f89, 246),
+        246 => (0xbfa992, 247),
+        247 => (0xcbb399, 248),
+        249 => (0xd4bca1, 249),
+        250 => (0xe0cbb5, 250),
+        252 => (0xf6e8d2, 252),
+        253 => (0xffefdc, 253),
+        255 => (0xfff8ea, 255),
+        // Reuse the same gold, amber and coral across all panes.
+        121 => (0xffdf57, 220),       // active selection and normal mode
+        221 => (0xffb433, 214),       // search, partial coverage
+        140 | 147 => (0xff9742, 208), // headings
+        203 => (0xff644f, 203),       // current marker and warnings
+        108 => (0xb69b81, 246),       // comments
+        109 => (0xc8ad92, 248),
+        110 => (0xffb470, 215),
+        111 => (0xffd66b, 221),       // functions and folders
+        116 => (0xffb078, 216),       // types and insert mode
+        117 => (0xffc599, 222),       // operators
+        151 => (0xf9d496, 223),       // strings
+        153 => (0xd4aa79, 180),       // other search matches
+        180 => (0xff9c52, 215),       // numbers and bytes
+        181 | 183 => (0xff8167, 209), // keywords
+        215 => (0xff9360, 209),
+        218 => (0xffa08a, 216),       // macros
+        _ => return None,
     })
 }
+
 pub struct Renderer {
     rgb:bool,
     before: Vec<Cell>,
@@ -368,7 +459,7 @@ mod tests {
             screen.highlight(1, 1, 232, 110);
             let mut row = String::new();
             Screen::ansi_row(&screen.cells[12..24], &mut row);
-            assert!(row.contains("\x1b[38;5;232;48;5;110m \x1b[38;5;252;49m"));
+            assert!(row.contains("\x1b[38;5;232;48;5;215m \x1b[38;5;252;49m"));
         }
     }
 
@@ -395,6 +486,84 @@ mod tests {
 #[cfg(test)]
 mod presentation_tests {
     use super::*;
+    #[test]
+    fn new_and_existing_configs_share_active_colors() {
+        for accent in [117, 121, 220] {
+            for theme in ["terminal", "midnight"] {
+                let mut s = Screen::new(2, 1);
+                s.put(0, 0, "x", 121, None, 1);
+                s.put(1, 0, "y", 232, Some(121), 1);
+                s.theme(theme, accent);
+                for rgb in [true, false] {
+                    let mut row = String::new();
+                    Screen::paint_row(&s.cells, &mut row, rgb);
+                    let gold = if rgb { "2;255;223;87" } else { "5;220" };
+                    assert!(row.contains(&format!("38;{gold};49mx")));
+                    assert!(row.contains(&format!("48;{gold}my")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn custom_accents_do_not_recolor_other_roles_with_the_same_number() {
+        let mut s = Screen::new(3, 1);
+        s.put(0, 0, "a", 121, None, 1);
+        s.put(1, 0, "b", 111, None, 1);
+        s.put(2, 0, "c", 232, Some(121), 1);
+        s.theme("terminal", 111);
+        for rgb in [true, false] {
+            let mut row = String::new();
+            Screen::paint_row(&s.cells, &mut row, rgb);
+            assert!(row.contains("38;5;111;49ma") && row.contains("48;5;111mc"));
+            assert!(row.contains(if rgb { "38;2;255;214;107;49mb" } else { "38;5;221;49mb" }));
+        }
+    }
+
+    #[test]
+    fn both_color_depths_stay_warm_on_each_canvas() {
+        for role in 0..=255 {
+            for paper in [true, false] {
+                let Some((rgb, index)) = palette(role, paper) else { continue };
+                let (r, g, b) = (rgb >> 16, (rgb >> 8) & 255, rgb & 255);
+                assert!(r >= g && g >= b, "role {role} on paper={paper}");
+                if index < 232 {
+                    let cube = index - 16;
+                    assert!(cube / 36 >= cube / 6 % 6 && cube / 6 % 6 >= cube % 6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paper_keeps_inverse_labels_and_darkens_text_and_logo() {
+        let mut s = Screen::new(4, 1);
+        s.put(0, 0, "x", 121, None, 1);
+        s.put(1, 0, "y", 232, Some(121), 1);
+        s.logo_row(2, 0, "██", 2);
+        s.theme("paper", 117);
+        let mut row = String::new();
+        Screen::paint_row(&s.cells, &mut row, false);
+        assert!(row.contains("38;5;94;48;5;255mx"));
+        assert!(row.contains("38;5;232;48;5;220my"));
+        assert!(row.contains("38;5;136;48;5;255m█"));
+        assert!(row.contains("38;5;124;48;5;255m█"));
+    }
+
+    #[test]
+    fn banner_colors_are_isolated_from_the_editor_palette() {
+        let mut s = Screen::new(4, 1);
+        s.logo_row(0, 0, "███", 3);
+        s.put(3, 0, "x", 117, None, 1);
+        s.theme("terminal", 144);
+        for (rgb, left, right) in [(true, "38;2;255;255;0;", "38;2;255;0;0;"),
+                                   (false, "38;5;226;", "38;5;196;")] {
+            let mut out = String::new();
+            Screen::paint_row(&s.cells, &mut out, rgb);
+            assert!(out.contains(left) && out.contains(right) && !out.contains(";48;"));
+            assert!(out.contains(if rgb { "38;2;255;197;153;49mx" } else { "38;5;222;49mx" }));
+        }
+    }
     #[test]
     fn styles_restore_weight_slant_and_default_background() {
         let mut s=Screen::new(4,1);

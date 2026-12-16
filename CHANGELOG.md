@@ -2,6 +2,15 @@
 
 [README](README.md) · [Keyboard controls](README.md#terminal-controls) · [All releases](https://github.com/La-Farina/Epoxite/releases)
 
+## [v1.1c](docs/releases/v1.1c.md) · A shared terminal palette
+
+- The [start screen](docs/screenshots/start.png) and loading screen share a yellow-to-red Epoxite wordmark. A compact title leaves room for actions on smaller terminals.
+- Gold marks the active selection, orange labels sections and coral marks the current row. The [workspace](docs/screenshots/workspace.png), command menu, search bar and [function browser](docs/screenshots/functions.png) use the same keyboard hints.
+- Rust syntax, byte values and file names use warm colors in both truecolor and 256-color terminals. Terminal and Midnight retain the terminal background and white splits. Paper uses dark ink on a light background.
+- Existing configuration files and shortcuts still work. The previous default accent values now select gold. Older sessions keep their bookmarks and cursor positions for matching inputs.
+
+The decompiler and its recovery limits are unchanged from v1.1b.
+
 ## [v1.1b](docs/releases/v1.1b.md) · Terminal workspace
 
 ### Appearance

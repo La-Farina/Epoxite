@@ -12,9 +12,9 @@ fn activity(renderer: &mut Renderer, path: &Path, stage: &str, t: Instant) -> io
     }
     let width = w.min(68);
     let x = (w - width) / 2;
-    let y = (h - 8) / 2 + usize::from(w >= 54 && h >= 16) * 3;
+    let y = chrome::masthead_y(w, h, 8);
     let inner = width - 6;
-    chrome::masthead(&mut s, y, "1.1b");
+    chrome::masthead(&mut s, y, crate::VERSION);
     let file = path.file_name().unwrap_or_default().to_string_lossy();
     s.put(
         x + 3,
@@ -41,7 +41,7 @@ fn activity(renderer: &mut Renderer, path: &Path, stage: &str, t: Instant) -> io
     let last = inner - 4;
     let p = last - (count % (last * 2)).abs_diff(last);
     s.put(x + 3, y + 4, &"─".repeat(inner), 243, None, inner);
-    s.put(x + 3 + p, y + 4, "━━━━", 116, None, 4);
+    s.logo_row(x + 3 + p, y + 4, "━━━━", 4);
     s.put(x + 3, y + 6, "Read-only analysis", 247, None, inner);
     renderer.draw(s)
 }

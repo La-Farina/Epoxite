@@ -169,7 +169,7 @@ pub(crate) fn draw_editor(
                 1,
             );
         } else if current {
-            s.put(r.x, y, "›", ACCENT, None, 1)
+            s.put(r.x, y, "›", chrome::MARKER, None, 1)
         }
         if bits && line.is_ascii() && line.len() == 22 {
             for (start, end, color) in [(0, 8, 245), (10, 14, 252), (14, 18, 250), (20, 22, 180)] {

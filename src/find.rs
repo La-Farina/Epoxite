@@ -173,13 +173,14 @@ impl App {
     pub(crate) fn find_bar(&self, s: &mut Screen) {
         let y = s.height - 1;
         let label = self.ui.search.label();
-        let hints = if s.width >= 74 {
-            "↑↓ Move   Enter Keep   Esc Cancel"
+        let hints: &[(&str, &str)] = if s.width >= 74 {
+            &[("↑↓", "Move"), ("Enter", "Keep"), ("Esc", "Cancel")]
         } else {
-            ""
+            &[]
         };
-        let space = s.width.saturating_sub(7 + label.len() + hints.len());
-        s.put(1, y, "/", ACCENT, None, 1);
+        let width = chrome::hint_width(hints);
+        let space = s.width.saturating_sub(7 + label.len() + width);
+        s.put(1, y, "/", chrome::MARKER, None, 1);
         if self.prompt.is_empty() {
             s.put(3, y, "Find", FAINT, None, space)
         } else {
@@ -192,9 +193,9 @@ impl App {
                 space,
             )
         }
-        s.put(s.width - 1 - hints.len(), y, hints, 247, None, hints.len());
+        chrome::keys(s, s.width - 1 - width, y, width, hints);
         s.put(
-            s.width - 3 - hints.len() - label.len(),
+            s.width - 3 - width - label.len(),
             y,
             &label,
             if self.ui.search.active() {

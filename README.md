@@ -2,22 +2,22 @@
 
 **Inspect a binary and edit the Rust recovered from it, side by side in your terminal.**
 
-[Get v1.1b](https://github.com/La-Farina/Epoxite/releases/tag/v1.1b) · [Install](#install) · [First session](#first-session) · [Keys](#terminal-controls) · [CLI reference](#command-reference) · [Update log](CHANGELOG.md)
+[Install](#install) · [First session](#first-session) · [Keys](#terminal-controls) · [CLI reference](#command-reference) · [What’s new in v1.1c](docs/releases/v1.1c.md) · [Update log](CHANGELOG.md)
 
-![Epoxite shows binary bytes on the left, Fibonacci in editable Rust in the center, and functions and files on the right](docs/screenshots/workspace.png)
+![Epoxite shows the bytes of a Fibonacci executable on the left, its editable Rust in the center, and the function list and files on the right](docs/screenshots/workspace.png)
 
 Epoxite is an experimental decompiler and editor for Linux ELF files, raw machine code, hex and binary digits. Its Rust recovery supports subsets of AArch64, x86_64 and 32-bit x86. Recovery depends on the instructions and metadata in each input. Epoxite has no third-party Rust crate dependencies.
 
-**[New in v1.1b](docs/releases/v1.1b.md)** · A Vim-inspired layout keeps the terminal background visible between thin white splits. The status line shows the current mode, file, architecture and cursor position. Press `f` to preview a function or `x` to inspect its bytes in hex. The editing keys are still `w` and `Esc`.
+**New in v1.1c** · Follow the gold selection from the [start screen](#first-session) to the [function browser](#finding-a-function). Orange headings separate sections and a coral marker picks out the current row. The terminal background and thin white pane dividers stay visible.
 
-[Start screen](docs/screenshots/start.png) · [Function browser](docs/screenshots/functions.png) · [Recovery limits](#understand-coverage) · [Benchmarks](#benchmarks)
+[Recovery limits](#understand-coverage) · [Benchmarks](#benchmarks) · [Releases](https://github.com/La-Farina/Epoxite/releases)
 
 ## Install
 
-Use a recent stable Rust toolchain, Cargo, a system linker and a Unix terminal with `stty`. The following commands build the tagged release and try a bundled example.
+Use a recent stable Rust toolchain, Cargo, a system linker and a Unix terminal with `stty`. These commands build the current source and try a bundled example.
 
 ```sh
-git clone --branch v1.1b https://github.com/La-Farina/Epoxite.git
+git clone https://github.com/La-Farina/Epoxite.git
 cd Epoxite
 sh install.sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -40,7 +40,11 @@ Run `epoxite doctor` to check local tools. Assembly display can use GNU objdump 
 
 ## First session
 
-Run `epoxite` for the start screen or `epoxite examples/add.o` to open the bundled object directly.
+Run `epoxite` to open the start screen. Type to filter actions, press `Ctrl+O` to open a file, or press `1`–`4` to reopen a recent file.
+
+![Epoxite start screen with a yellow-to-red wordmark, Open file selected, four recent files and keyboard shortcuts](docs/screenshots/start.png)
+
+To follow along with the bundled example, run `epoxite examples/add.o` from the repository root.
 
 1. Press `f`, type `subtract` and select the result. With at least 78 columns and 15 rows, a read-only preview shows the matching Rust from the current buffer. Press `Enter` to jump to the bytes or `Esc` to cancel.
 2. Press `1` to focus the binary. Use `x` to switch between bits and hex. In the hex grid, move one byte with Left or Right and one row with Up or Down. Press `!` to expand the pane and `Esc` to restore the split.
@@ -48,11 +52,13 @@ Run `epoxite` for the start screen or `epoxite examples/add.o` to open the bundl
 4. Press `w` to edit. The status line changes from **NORMAL** to **INSERT**. Press `Esc` to finish editing and `s` to save. A `[+]` marks unsaved text, including freshly generated Rust.
 5. Press `3` to browse files or `Ctrl+P` to search commands. Reopen saved work with `epoxite open DIR`. Opening the original binary regenerates Rust. Epoxite chooses a separate output directory if the generated code differs from an existing saved library.
 
-### Finding a function in a stripped executable
+### Finding a function
 
-![Function results filtered to readable code with a preview of a byte hash](docs/screenshots/functions.png)
+Press `f` to browse functions. In this example, selecting `fibonacci` previews the Rust loop on the right. Press `Enter` to jump to the function or `Esc` to keep your place.
 
-Press `f` and use `Tab` to cycle through all, readable, register, partial and skipped ranges. Filter by name, address, role or status. Use `Ctrl+U` to clear the query. A leading `~` marks a suggested name. The original symbol or address stays visible below the results. A range without a matching definition may have no Rust preview.
+![Function browser with fibonacci selected at address 0x117c, its Rust preview, and filters for readable, register, partial and skipped ranges](docs/screenshots/functions.png)
+
+Use `Tab` to cycle through all, readable, register, partial and skipped ranges. Filter by name, address, role or status. Use `Ctrl+U` to clear the query. When a binary has been stripped, a leading `~` marks a suggested name. The original symbol or address stays visible below the results. A range without a matching definition may have no Rust preview.
 
 Back in the editor, `,` and `.` move between readable functions in address order. On wide screens, `g` toggles the list above Files. Pressing `3` gives Files the full right column.
 
@@ -126,6 +132,8 @@ Through 512 operations, this path emits individual Rust statements. Larger funct
 Run `epoxite config` to create the default configuration if missing and print its path. Open **Settings** in the launcher to edit it. Restart to apply saved changes. The default path is `~/.config/epoxite/config.toml`, honoring `XDG_CONFIG_HOME`.
 
 - The `terminal` and `midnight` themes use your terminal background. Choose `paper` for a light background. The interface supports truecolor and 256-color terminals. No icon font is required.
+- The full logo fits on the start screen at 67 columns by 24 rows. Smaller windows show a compact title.
+- Under `[appearance]`, the default `accent = 220` selects gold. Older defaults `117` and `121` also select gold. Other accent values use the corresponding terminal color in `terminal` and `midnight`.
 - Under `[appearance]`, set `wrap = false` to disable line wrapping or `outline = false` to hide the readable list. The `z` and `g` keys toggle them during a session.
 - Set `assembly` and `explorer` percentages under `[layout]`. Rust takes the remaining width. When inspecting a binary at 90 columns and 10 rows or more, all three panes fit. At 62–89 columns, `3` swaps Binary for Files alongside Rust. Smaller windows show the focused pane.
 - Mouse input, line numbers, indentation, cache use and shortcut aliases are configurable.
