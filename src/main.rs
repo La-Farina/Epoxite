@@ -2,6 +2,7 @@
 //! Rust standard library only. Binary recovery is experimental and conservative.
 mod binary;
 mod lift;
+mod labels;
 mod finale_decoder;
 mod finale_revisions;
 mod finale_routes;
@@ -114,6 +115,7 @@ struct Options {
     function: Option<String>,
     lift_rust: bool,
     readable_only: bool,
+    all:bool, no_format:bool,
     dump_rust: bool,
     dump_raw: bool,
     calls: bool,
@@ -138,11 +140,11 @@ struct Options {
     path_bounds_at: Option<u64>,
     stack_map_at: Option<u64>,
 }
-const VERSION: &str = "1.1c";
+const VERSION: &str = "1.3a";
 
 fn usage() {
     println!("Machine code: epoxite FILE.raw | --hex '89 f8 01 f0 c3' | --bits '10001001 ...'\n  Optional --raw aarch64|x86_64|x86 and --base 0x1000. Text files use .hex or .bits.\n  Raw architecture guesses use return bytes and can be wrong.");
-    println!("Epoxite {VERSION} | inspect, coverage, lift, functions, symbols, strings, decompile FILE [-o DIR], open PATH, verify DIR, config, themes, doctor\nCtrl+P commands / ? help / f functions / , . readable / x hex / Tab pane / Ctrl+O open / Ctrl+G jump");
+    println!("Epoxite {VERSION} | inspect, coverage, stats, explain FILE [--function NAME], graph FILE, compare FILE OTHER, label FILE ADDRESS NAME, lift, functions, symbols, strings, decompile FILE [-o DIR], open PATH, verify DIR, config, themes, doctor\nCtrl+P commands / ? help / f functions / , . readable / x hex / Tab pane / Ctrl+O open / Ctrl+G jump");
     println!("Epoxite {VERSION} — dependency-free terminal binary inspector / Rust editor\n\n\
 Usage: epoxite [FILE] [OPTIONS]\n\n\
   FILE                 ELF executable, raw binary, PE/Mach-O or text file\n\
@@ -152,6 +154,8 @@ Usage: epoxite [FILE] [OPTIONS]\n\n\
   --function NAME      Prefer simple Rust for one symbol or 0xADDR\n\
   --app-only           Exclude recognized startup and runtime helpers\n\
   clean FILE           Concise Rust with inferred names, omitting recognized runtime\n\
+  --all                Keep runtime and trivial helpers in clean output\n\
+  --no-format          Skip automatic rustfmt in clean and readable views\n\
   readable FILE        Annotate addresses and infer possible switch tags\n\
   faithful FILE        Checked machine translation, including partial paths\n\
   MODE FILE -o PATH    Save a fresh .rs file or a grouped Cargo project\n\
@@ -198,12 +202,14 @@ fn parse_address(s: &str) -> Result<u64, String> {
 }
 fn options() -> Result<Option<Options>, String> {
     let mut args = desk::args()?.into_iter();
-    let mut opt = Options { view:None,inline:None, file: None, raw_arch: None, base: 0, output: None, inspect: false, app_only:false,coverage:false, function:None, lift_rust:false, readable_only:false, dump_rust: false, dump_raw: false, calls: false, export: None, audit: false, graph: false, print_strings: false, entry_main: false, cfg_at: None, cfg_dot_at: None, dataflow_at: None, ssa_at: None, bench_at: None, stack_at: None, memory_ir_at: None, rust_fragments_at: None, array_ir_at: None, symbolic_arrays_at: None, provenance_at: None, bounds_at: None, loop_bounds_at: None, path_bounds_at: None, stack_map_at: None };
+    let mut opt = Options { all:false,no_format:false,view:None,inline:None, file: None, raw_arch: None, base: 0, output: None, inspect: false, app_only:false,coverage:false, function:None, lift_rust:false, readable_only:false, dump_rust: false, dump_raw: false, calls: false, export: None, audit: false, graph: false, print_strings: false, entry_main: false, cfg_at: None, cfg_dot_at: None, dataflow_at: None, ssa_at: None, bench_at: None, stack_at: None, memory_ir_at: None, rust_fragments_at: None, array_ir_at: None, symbolic_arrays_at: None, provenance_at: None, bounds_at: None, loop_bounds_at: None, path_bounds_at: None, stack_map_at: None };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--desk-done" => return Ok(None),
             "-h" | "--help" => { usage(); return Ok(None); }
             "--function" => opt.function=Some(args.next().ok_or("--function requires a name or 0x address")?),
+            "--all"=>opt.all=true,
+            "--no-format"=>opt.no_format=true,
             "--app-only" => opt.app_only=true,
             "--clean"|"--readable"|"--faithful"=>{
                 if opt.view.is_some(){return Err("Choose one view".into())}
@@ -839,6 +845,8 @@ fn osc52(text: &str) {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let Some(opt) = options().map_err(|e| format!("{e}\nRun epoxite --help"))? else { return Ok(()); };
+    if opt.all && (opt.view!=Some(lift::style::View::Clean) || opt.app_only){return Err("Use --all with clean, without --app-only".into())}
+    if opt.no_format && !matches!(opt.view,Some(lift::style::View::Clean|lift::style::View::Readable)){return Err("Use --no-format with clean or readable".into())}
     if let Some(view)=opt.view {
         use lift::style::{self,View};
         if opt.coverage || opt.lift_rust || opt.readable_only || opt.dump_rust || opt.dump_raw || opt.export.is_some() || opt.inspect || opt.audit || opt.calls || opt.graph || opt.print_strings || opt.entry_main || opt.cfg_at.is_some(){
@@ -847,7 +855,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let path=opt.file.as_deref().ok_or("Missing input file for this view")?;
         let mut bin=machine::input(path,opt.raw_arch.as_deref(),opt.base,opt.inline.as_deref())?;
         if bin.raw && bin.arch=="unknown"{return Err(machine::HINT.into())}
-        if opt.app_only || view==View::Clean {lift::filter_runtime(&mut bin)}
+        if opt.app_only {lift::filter_runtime(&mut bin)}
         let machine=view==View::Faithful;
         let mut report=String::new();
         let code=if let Some(key)=&opt.function{
@@ -860,7 +868,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             report=result.report;
             result.source
         };
-        let rendered=style::render(&bin,code,view)?;
+        let rendered=style::render(&bin,code,view,&report,opt.all || opt.function.is_some(),!opt.no_format)?;
+        let hidden=rendered.omitted.lines().count().saturating_sub(1);
+        if hidden>0 {eprintln!("Epoxite hid {hidden} unreferenced helpers. Use clean --all to include them.")}
         if let Some(dest)=opt.output{style::save(&bin,&dest,&rendered,&report)?;println!("Saved {}",dest.display())}
         else{print!("{}",rendered.code)}
         return Ok(())

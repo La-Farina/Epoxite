@@ -704,6 +704,7 @@ impl App {
                     let space = w.saturating_sub(n + 2);
                     let label = if kind == "skipped" {
                         "No match · editor unchanged".into()
+                    } else if let Some(label)=self.ui.labels.get(&f.address) { label.clone()
                     } else if let Some(label) = self.ui.aliases.get(&f.address) {
                         format!("~{label}")
                     } else {

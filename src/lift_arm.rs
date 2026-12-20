@@ -526,6 +526,7 @@ pub(super) fn one(im: &Image, pc: u64, b: &[u8], facts: &Facts) -> Option<Inst> 
         i.line(format!("s.v[{d}]=s.load_vec(s.r[{n}])?;"));
         i.put(&Reg(n), 64, offset(&reg(n), delta))
     } else if t & 0xffc00000 == 0x3d800000 {
+        i.save_vector = Some((d, n, ((t >> 10 & 4095) * 16) as i64));
         i.line(format!(
             "s.store_vec(s.r[{n}].wrapping_add({}),s.v[{d}])?;",
             (t >> 10 & 4095) * 16
@@ -538,6 +539,7 @@ pub(super) fn one(im: &Image, pc: u64, b: &[u8], facts: &Facts) -> Option<Inst> 
         ))
     } else if t & 0xffc00000 == 0x3dc00000 {
         let address = facts[n as usize]?.wrapping_add((t >> 10 & 4095) as u64 * 16);
+        i.const_vector = Some((d, address));
         let value = im.vector(address)?;
         i.line(format!(
             "if s.r[{n}]!={} {{return Err(\"unexpected constant base\")}}",
@@ -567,7 +569,15 @@ pub(super) fn one(im: &Image, pc: u64, b: &[u8], facts: &Facts) -> Option<Inst> 
         i.vector = Some(LaneOp::Add(d, n, m));
         vec_op(&mut i, d, n, m, "x.wrapping_add(y)")
     } else if t & 0xffe0fc00 == 0x6ea08400 {
+        i.vector = Some(LaneOp::Subtract(d, n, m));
         vec_op(&mut i, d, n, m, "x.wrapping_sub(y)")
+    } else if t & 0xfffffc00 == 0x6e205800 {
+        i.vector = Some(LaneOp::Invert(d, n));
+        i.line(format!("s.v[{d}]=s.v[{n}].map(|x| !x);"))
+    } else if t & 0xffe0fc00 == 0x6e004000 && n == m {
+        // EXT of a register with itself by 8 bytes swaps its 64-bit halves.
+        i.vector = Some(LaneOp::Shuffle(d, n, 0x4e));
+        i.line(format!("let v=s.v[{n}]; s.v[{d}]=[v[2],v[3],v[0],v[1]];"))
     } else if t & 0xfffffc00 == 0x5e180400 {
         i.vector = Some(LaneOp::HighPair(d, n));
         i.line(format!("s.v[{d}]=[s.v[{n}][2],s.v[{n}][3],0,0];"))
@@ -584,9 +594,16 @@ pub(super) fn one(im: &Image, pc: u64, b: &[u8], facts: &Facts) -> Option<Inst> 
         if !sub {
             i.line(format!("s.v[{d}][2]=0;s.v[{d}][3]=0;"))
         }
+    } else if matches!(t & 0xffe0fc00,0x0ea01c00 | 0x0e201c00) {
+        let op=if t & 0x00800000 != 0 {Or} else {And};
+        i.vector=Some(LaneOp::LogicPair(d,n,m,op));
+        vec_op(&mut i,d,n,m,if op==Or {"x | y"} else {"x & y"});
+        i.line(format!("s.v[{d}][2]=0;s.v[{d}][3]=0;"))
     } else if t & 0xffe0fc00 == 0x4ea01c00 {
+        i.vector = Some(LaneOp::Logic(d, n, m, Or));
         vec_op(&mut i, d, n, m, "x | y")
     } else if t & 0xffe0fc00 == 0x4e201c00 {
+        i.vector = Some(LaneOp::Logic(d, n, m, And));
         vec_op(&mut i, d, n, m, "x & y")
     } else if t & 0xfffffc00 == 0x4eb1b800 {
         i.vector = Some(LaneOp::Horizontal(d, n));
@@ -607,6 +624,9 @@ pub(super) fn one(im: &Image, pc: u64, b: &[u8], facts: &Facts) -> Option<Inst> 
             t >> 19 & 3,
             zr(n).read(32)
         ))
+    } else if t & 0xffffffe0 == 0x6f07e7e0 {
+        i.vector = Some(LaneOp::Ones(d));
+        i.line(format!("s.v[{d}]=[u32::MAX;4];"))
     } else if t & 0xffffffe0 == 0x6f00e400 {
         i.vector = Some(LaneOp::Zero(d));
         i.line(format!("s.v[{d}]=[0;4];"))

@@ -4,11 +4,14 @@ use super::*;
 mod packed;
 #[path = "lift_unroll.rs"]
 mod unroll;
+#[path = "lift_query.rs"]
+mod query;
 
 pub(super) fn recover(im: &Image, g: &Graph) -> Option<String> {
     if g.map.len() > 180 {
         return None;
     }
+    if let Some(result)=query::recover(g,im.abi) {return Some(result)}
     if g.map.values().any(|i| i.predicate.is_some()) {
         return predicate(g, im.abi, 32).or_else(|| predicate(g, im.abi, 64));
     }
@@ -188,6 +191,15 @@ fn predicate(g: &Graph, abi: u8, w: u8) -> Option<String> {
             let t: Test = predicate?;
             if let Some(sig) = interval(&t, w) {
                 return Some(sig);
+            }
+            // The final CSET or SETcc materializes a predicate, even if a
+            // mask, rotation or other unsigned computation precedes the test.
+            if !t.signed && (!matches!(t.a,Arg(_) | K(_)) || !matches!(t.b,Arg(_) | K(_))) {
+                if t.a.size()+t.b.size()>64 {return None}
+                let mut p=Printer{w,labels:BTreeMap::new(),used:BTreeSet::new()};
+                let (a,b)=(p.value(&t.a,true)?,p.value(&t.b,true)?);
+                if p.used!=BTreeSet::from([0]) {return None}
+                return Some(format!("(x: u{w}) -> bool {{\n    {a} {} {b}\n}}\n", t.op));
             }
             let ty = if t.signed { "i" } else { "u" };
             let mut max = None;
@@ -903,26 +915,27 @@ fn lanes(g: &Graph, abi: u8) -> Option<String> {
     let mut v: [Option<[Option<u128>; 4]>; 32] = [None; 32];
     let mut result = None;
     let mut width = 0;
-    let xor = g
-        .map
-        .values()
-        .any(|i| matches!(i.vector, Some(LaneOp::XorLanes(..))));
-    if xor
-        && g.map
-            .values()
-            .any(|i| matches!(i.vector, Some(LaneOp::Add(..) | LaneOp::Horizontal(..))))
-    {
-        return None;
+    let mut logic = None;
+    for i in g.map.values() {
+        let k = match i.vector {
+            Some(LaneOp::XorLanes(..)) => Xor,
+            Some(LaneOp::Logic(_,_,_,k) | LaneOp::LogicPair(_,_,_,k)) => k,
+            Some(LaneOp::Add(..) | LaneOp::Horizontal(..)) => Add,
+            _ => continue,
+        };
+        if logic.replace(k).is_some_and(|prev|prev!=k) {return None;}
     }
+    let op = logic?;
     let mut halves = [None; 32];
     let mut pairs = false;
     for i in g.map.values() {
         if matches!(i.flow, Flow::Return) && s.stack.is_empty() {
             if width > 0 && result? == (1u128 << width) - 1 {
-                if xor {
-                    return Some(format!("(data: &[u32; {width}]) -> u32 {{\n    data.iter().fold(0, |acc, &item| acc ^ item)\n}}\n"));
-                }
-                return Some(array_sum(width));
+                if op == Add {return Some(array_sum(width));}
+                let (seed,symbol) = match op {
+                    Xor => ("0","^"), And => ("u32::MAX","&"), Or => ("0","|"), _ => return None,
+                };
+                return Some(format!("(data: &[u32; {width}]) -> u32 {{\n    data.iter().fold({seed}, |acc, &item| acc {symbol} item)\n}}\n"));
             }
             return None;
         }
@@ -960,7 +973,7 @@ fn lanes(g: &Graph, abi: u8) -> Option<String> {
                 let a = v[r as usize]?;
                 v[d as usize] = Some([a[2], a[3], None, None])
             }
-            Some(LaneOp::ToPair(d, r)) if xor => {
+            Some(LaneOp::ToPair(d, r)) if op!=Add => {
                 let a = v[r as usize]?;
                 halves[d as usize] = Some((a[0]?, a[1]?));
                 pairs = true
@@ -970,7 +983,7 @@ fn lanes(g: &Graph, abi: u8) -> Option<String> {
                     let RegIn(r) = **a else { return None };
                     halves[*d as usize] = Some((halves[r as usize]?.1, 0))
                 }
-                Action::Assign(Some(0), 32, Bin(Xor, a, b), false) => {
+                Action::Assign(Some(0), 32, Bin(k, a, b), false) if *k==op => {
                     let (RegIn(l), RegIn(r)) = (a.as_ref(), b.as_ref()) else {
                         return None;
                     };
@@ -978,11 +991,11 @@ fn lanes(g: &Graph, abi: u8) -> Option<String> {
                 }
                 _ => return None,
             },
-            Some(LaneOp::XorLanes(d, l, r, false)) => {
+            Some(LaneOp::XorLanes(d, l, r, false) | LaneOp::LogicPair(d,l,r,_)) => {
                 let (x, y) = (v[l as usize]?, v[r as usize]?);
                 v[d as usize] = Some([merge(x[0]?, y[0]?), merge(x[1]?, y[1]?), None, None])
             }
-            Some(LaneOp::Add(d, l, r) | LaneOp::XorLanes(d, l, r, true)) => {
+            Some(LaneOp::Add(d, l, r) | LaneOp::XorLanes(d, l, r, true) | LaneOp::Logic(d,l,r,_)) => {
                 let (x, y) = (v[l as usize]?, v[r as usize]?);
                 v[d as usize] = Some(std::array::from_fn(|j| merge(x[j]?, y[j]?)));
             }

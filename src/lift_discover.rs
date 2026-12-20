@@ -251,6 +251,68 @@ fn segment_frames(b: &BinaryInfo, im: &Image) -> Option<Region> {
     }
     None
 }
+// A function compiled without unwind tables can sit between two FDEs.
+// Only try a single complete, aligned frame in a small, padded gap.
+// Keep its inferred provenance in the name and never subdivide known ranges.
+fn padded_frame(im: &Image, left: &Function, right: &Function, regions: &[Region]) -> Option<Function> {
+    if im.abi != 1 || !left.name.ends_with("_frame") || !right.name.ends_with("_frame") {
+        return None;
+    }
+    let from = left.address.checked_add(left.size as u64)?;
+    let len = usize::try_from(right.address.checked_sub(from)?).ok()?;
+    if !(16..=512).contains(&len) || right.address & 15 != 0 {return None;}
+    let (offset, space) = locate(regions, from)?;
+    if space < len {return None;}
+    let data = im.b.data.get(offset..offset.checked_add(len)?)?;
+    let mut pos = 0;
+    let mut last = 0;
+    let mut entry = None;
+    let mut pops = false;
+    let mut prev_pop = false;
+    let mut pushes = 0;
+    let mut save = None;
+    while pos < len {
+        let pc = from.checked_add(pos as u64)?;
+        let ins = x86::one(im, pc, &data[pos..], &[None;32])?;
+        let next = usize::try_from(ins.next.checked_sub(from)?).ok()?;
+        if next <= pos || next > len { return None; }
+        let nop = matches!(ins.action, Action::Nop) && matches!(ins.flow, Flow::Next)
+            && ins.text.is_empty() && ins.written.is_empty();
+        if !nop {
+            if entry.is_none() {
+                if pc & 15 != 0 || pos > 15 || pos == 0 {return None;}
+                let Action::Push(reg @ (3 | 5 | 12..=15)) = ins.action else {return None};
+                save = Some(reg);
+                entry = Some(pos);
+            }
+            if matches!(ins.flow,Flow::Stop(_)) {return None;}
+            if matches!(ins.action,Action::Push(_)) {pushes += 1;}
+            if matches!(ins.flow,Flow::Return) {
+                if !prev_pop { return None; }
+                pops = true;
+            }
+            prev_pop = matches!(ins.action, Action::Pop(reg) if Some(reg) == save);
+            last = next;
+        }
+        pos = next;
+    }
+    let start = entry?;
+    if !pops || pushes == 0 || !(1..=15).contains(&(len - last)) {return None;}
+    let address = from.checked_add(start as u64)?;
+    let f = Function { address, offset: offset.checked_add(start)?,
+        size: last.checked_sub(start)?, name: format!("sub_{address:x}_gap") };
+    let g = decode(im, &f).ok()?;
+    // Reject hidden code, invalid decodes and holes between reachable blocks.
+    let mut expected = address;
+    for (&at, i) in &g.map {
+        if at != expected || matches!(&i.flow,Flow::Stop(s) if !s.starts_with("no return at")) {
+            return None;
+        }
+        expected = i.next;
+    }
+    (expected == from.checked_add(last as u64)?).then_some(f)
+}
+
 pub(crate) fn discover(b: &mut BinaryInfo, text: Option<Region>) {
     let Some(mode) = abi(b) else { return };
     if b.raw || b.truncated || !matches!(read(&b.data, 16, 2), Some(2 | 3)) {
@@ -322,6 +384,13 @@ pub(crate) fn discover(b: &mut BinaryInfo, text: Option<Region>) {
             }
         }
     }
+    if unnamed && mode == 1 && map.len() < 8192 {
+        let ordered = map.values().collect::<Vec<_>>();
+        let extra = ordered.windows(2).take(4096)
+            .filter_map(|pair| padded_frame(&im, pair[0], pair[1], &regions))
+            .take((8192-map.len()).min(256)).collect::<Vec<_>>();
+        for f in extra { map.entry(f.address).or_insert(f); }
+    }
     let mut list = map.into_values().collect::<Vec<_>>();
     for j in 0..list.len() {
         if guessed(&list[j]) && j + 1 < list.len() {
@@ -366,6 +435,8 @@ fn role(f: &Function, external: &BTreeSet<String>, reachable: bool) -> &'static 
             | "__rust_alloc_zeroed"
             | "__rust_start_panic"
             | "__rust_probestack"
+            | "_dl_relocate_static_pie"
+            | "__rdl_alloc" | "__rdl_dealloc" | "__rdl_realloc" | "__rdl_alloc_zeroed"
     ) {
         return "runtime";
     }

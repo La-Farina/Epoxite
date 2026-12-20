@@ -255,7 +255,7 @@ fn lookup(im: &Image, g: &Graph, end: u64) -> Option<(String, u64, u8, Vec<u64>)
             return Some((out, hit, r, values));
         }
         if let Some((d, val)) = i.known {
-            if !matches!(i.action, Action::Assign(..)) || i.slot.is_some() {
+            if (!matches!(i.action, Action::Assign(..)) && i.pc_address.is_none()) || i.slot.is_some() {
                 return None;
             }
             s.regs[d as usize] = Some(K(val))
@@ -267,6 +267,84 @@ fn lookup(im: &Image, g: &Graph, end: u64) -> Option<(String, u64, u8, Vec<u64>)
     None
 }
 
+// LLVM can turn one of two recursive calls into a loop. Derive the
+// accumulator and both decreasing arguments from the decoded expressions.
+#[path = "lift_arm_fold.rs"]
+mod arm_fold;
+fn recursive_fold(g: &Graph, abi: u8, name: &str) -> Option<String> {
+    if abi == 0 {return arm_fold::recover(g,name);}
+    if abi != 1 || g.map.len() > 40 { return None; }
+    let seq = g.map.iter().filter(|(_,i)| !(matches!(i.flow,Flow::Next)
+        && matches!(i.action,Action::Nop) && i.text.is_empty())).collect::<Vec<_>>();
+    let [(_,save_a),(_,save_n),(_,space),(_,init),(_,zero),(_,cmp),(_,guard),middle @ ..,
+        (body,arg),(_,call),(_,one),(_,two),(_,test),(_,back),(exit,final_add),
+        (_,ret_val),(_,release),(_,pop_n),(_,pop_a),(_,ret)] = &seq[..] else {return None};
+    let (Action::Push(acc),Action::Push(counter)) = (&save_a.action,&save_n.action) else {return None};
+    if acc == counter || ![acc,counter].iter().all(|&&r|matches!(r,3|5|12..=15))
+        || !matches!(space.action,Action::Push(0))
+        || !matches!(pop_n.action,Action::Pop(r) if r==*counter)
+        || !matches!(pop_a.action,Action::Pop(r) if r==*acc)
+        || !matches!(&release.action,Action::Assign(Some(4),64,Bin(Add,a,b),_) if **a==RegIn(4) && **b==K(8))
+        || !matches!(ret.flow,Flow::Return)
+        || !matches!(call.flow,Flow::Call(t) if t==g.start) || call.indirect.is_some()
+        || !matches!(guard.flow,Flow::Branch(_,t) if t==**exit)
+        || !matches!(back.flow,Flow::Branch(_,t) if t==**body)
+        || middle.len()>1 { return None; }
+    for (_,i) in &seq {
+        if !matches!(i.flow,Flow::Next) && ![guard,call,back,ret].iter()
+            .any(|v|std::ptr::eq(**v,*i)) {return None;}
+    }
+    let mut s = State::new(1,32);
+    for i in [init,zero,cmp] {s.run(i)?;}
+    let Flow::Branch(c,_) = &guard.flow else {return None};
+    let t = s.branch(guard,c)?;
+    let K(bound @ 1..=65536)=t.b else {return None};
+    if t.op!="<" || t.a!=Arg(0) || t.signed || s.get(*counter)?!=Arg(0)
+        || s.get(*acc)?!=K(0) {return None;}
+    for (_,i) in middle { s.run(i)?; }
+    if s.get(*counter)?!=Arg(0) || s.get(*acc)?!=K(0) {return None;}
+    let (n,a,v)=(Local(1,0),Local(1,1),Local(1,2));
+    s.regs.fill(None);
+    s.regs[*counter as usize]=Some(n.clone());
+    s.regs[*acc as usize]=Some(a.clone());
+    s.run(arg)?;
+    let Bin(Sub,x,d)=s.get(7)? else {return None};
+    let K(delta)=*d else {return None};
+    if *x!=n || delta==0 || delta>bound {return None;}
+    s.regs[7]=None;
+    s.regs[0]=Some(v.clone());
+    s.flags=None;
+    for i in [one,two,test] {s.run(i)?;}
+    let rest=s.get(*counter)?;
+    let Bin(Sub,x,k)=&rest else {return None};
+    let K(step)=**k else {return None};
+    if **x!=n || step==0 || step>bound {return None;}
+    let Flow::Branch(c,_) = &back.flow else {return None};
+    let q=s.branch(back,c)?;
+    if q.signed || q.a!=rest || !((q.op==">=" && q.b==K(bound))
+        || (q.op==">" && q.b==K(bound-1))) {return None;}
+    let op=match s.get(*acc)? {
+        Bin(op,x,y) if (*x==a && *y==v) || (*x==v && *y==a) => op,
+        _=>return None,
+    };
+    if !matches!(op,Add|Or|Xor) {return None;}
+    s.regs.fill(None);
+    s.regs[*counter as usize]=Some(n.clone());
+    s.regs[*acc as usize]=Some(a.clone());
+    s.run(final_add)?;
+    s.run(ret_val)?;
+    if s.get(0)?!=simplify(op,a,n,32) {return None;}
+    emit_fold(name,bound,delta,step,op)
+}
+fn emit_fold(name:&str,bound:u64,delta:u64,step:u64,op:Math) -> Option<String> {
+    let prefix=if matches!(name,"n"|"acc") {"self::"} else {""};
+    let call=format!("{prefix}{name}(n - {delta})");
+    let join=|b:&str| match op {
+        Add=>format!("acc.wrapping_add({b})"), Xor=>format!("acc ^ {b}"), _=>format!("acc | {b}"),
+    };
+    Some(format!("(mut n: u32) -> u32 {{\n    let mut acc = 0u32;\n    while n >= {bound} {{\n        acc = {};\n        n -= {step};\n    }}\n    {}\n}}\n",join(&call),join("n")))
+}
+
 fn recursive(g: &Graph, abi: u8, name: &str) -> Option<String> {
     if g.map
         .values()
@@ -276,44 +354,41 @@ fn recursive(g: &Graph, abi: u8, name: &str) -> Option<String> {
     {
         return None;
     }
-    let K(base) = summary(g, abi, &BTreeMap::new(), None, Some(true))? else {
-        return None;
-    };
+    let mut bound = 0;
+    let base = summary(g, abi, &BTreeMap::new(), None, Some((true, &mut bound)))?;
+    if !(1..=65536).contains(&bound) { return None; }
     let sig = BTreeMap::from([(g.start, (name.into(), 1u8))]);
-    let mut trace = Calls {
-        signatures: &sig,
-        sites: vec![],
-    };
-    let result = summary(g, abi, &BTreeMap::new(), Some(&mut trace), Some(false))?;
-    let [(site, _, args)] = trace.sites.as_slice() else {
-        return None;
-    };
-    let [Shift(1, x, k)] = args.as_slice() else {
-        return None;
-    };
-    let K(shift) = **k else { return None };
-    if **x != Arg(0) || !(1..32).contains(&shift) {
-        return None;
-    }
+    let mut trace = Calls { signatures: &sig, sites: vec![] };
+    let result = summary(g, abi, &BTreeMap::new(), Some(&mut trace), Some((false, &mut bound)))?;
+    // Only descend on a strictly smaller unsigned argument. For subtraction,
+    // the base case must exclude underflow, even at the boundary.
+    if !(1..=2).contains(&trace.sites.len()) { return None; }
     let mut p = printer();
-    let result_key = Local(*site, 0);
-    let mut used = false;
-    result.leaves(&mut |v| used |= *v == result_key);
-    if !used {
-        return None;
-    }
     p.labels.insert(Arg(0), "n".into());
-    p.labels.insert(result_key, "previous".into());
-    let expr = p.value(&result, false)?;
-    if p.used.iter().any(|&k| k != 0) {
-        return None;
+    let base = p.value(&base, false)?;
+    let mut calls = String::new();
+    for (j, (site, _, args)) in trace.sites.iter().enumerate() {
+        let [arg] = args.as_slice() else { return None };
+        let arg = match arg {
+            Shift(1, x, k) if **x == Arg(0) && matches!(**k,K(1..=31)) =>
+                format!("n >> {}", p.value(k,false)?),
+            Bin(Sub, x, k) if **x == Arg(0) && matches!(**k,K(n) if n>0 && n<=bound) =>
+                format!("n - {}", p.value(k,false)?),
+            _ => return None,
+        };
+        let var = ["previous", "earlier"][j];
+        let key = Local(*site, 0);
+        let mut used = false;
+        result.leaves(&mut |v| used |= *v == key);
+        if !used { return None; }
+        p.labels.insert(key, var.into());
+        let prefix = if matches!(name, "n" | "previous" | "earlier") { "self::" } else { "" };
+        writeln!(calls, "    let {var} = {prefix}{name}({arg});").ok()?;
     }
-    let prefix = if matches!(name, "n" | "previous") {
-        "self::"
-    } else {
-        ""
-    };
-    Some(format!("(n: u32) -> u32 {{\n    if n == 0 {{\n        return {base};\n    }}\n    let previous = {prefix}{name}(n >> {shift});\n    {expr}\n}}\n"))
+    let expr = p.value(&result, false)?;
+    if p.used.iter().any(|&k| k != 0) { return None; }
+    let guard = if bound == 1 { "n == 0".into() } else { format!("n < {bound}") };
+    Some(format!("(n: u32) -> u32 {{\n    if {guard} {{\n        return {base};\n    }}\n{calls}    {expr}\n}}\n"))
 }
 
 fn forward(g: &Graph, im: &Image, target: u64, name: &str, n: u8) -> Option<String> {
@@ -402,7 +477,7 @@ pub(super) fn link(
         let t = *u.calls.first().unwrap();
         let g = &graphs[&addr];
         let new = if t == addr {
-            recursive(g, im.abi, &names[&addr])
+            recursive(g, im.abi, &names[&addr]).or_else(|| recursive_fold(g, im.abi, &names[&addr]))
         } else {
             units
                 .get(&t)

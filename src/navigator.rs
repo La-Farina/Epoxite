@@ -182,7 +182,7 @@ impl App {
             if k > 0 {
                 browser.counts[k] += 1
             }
-            let hint = self.ui.aliases.get(&f.address).copied().unwrap_or("");
+            let hint = self.ui.labels.get(&f.address).map(String::as_str).or_else(||self.ui.aliases.get(&f.address).copied()).unwrap_or("");
             list.push(
                 format!(
                     "{:#x}  {kind}  {}  {role}  {hint}  {}",
@@ -480,7 +480,7 @@ impl App {
                 10,
             );
             let space = left - pad - 11;
-            let label = if let Some(hint) = u.aliases.get(&f.address) {
+            let label = if let Some(v)=u.labels.get(&f.address) { v.clone() } else if let Some(hint) = u.aliases.get(&f.address) {
                 format!("~{hint}")
             } else {
                 f.name.clone()
@@ -571,7 +571,7 @@ impl App {
                 }
             }
             if g.tabs {
-                let tag = if u.aliases.contains_key(&f.address) {
+                let tag = if u.labels.contains_key(&f.address) { "saved label   " } else if u.aliases.contains_key(&f.address) {
                     "~ inferred name   "
                 } else {
                     ""

@@ -1,13 +1,14 @@
-//! Fold a packed, wrapping u32 sum. For each length residue, q is the
+//! Fold a packed u32 reduction. For each length residue, q is the
 //! positive number of vector groups, k is a symbolic loop iteration.
 //! Validate the induction step before eliminating the counted back edge.
-//! Tokens identify input words; disjoint union is the only allowed addition.
+//! Disjoint tokens prove exact coverage. A single associative operation and
+//! its identity must agree across the vector loop, final shuffle and tail.
 use super::*;
 use LaneOp::{
     Advance, CountBytes, FromWord, Horizontal, Indexed, Insert, Load, Low, Pair, Shuffle, SumBytes,
     Zero,
 };
-type Lanes = [Option<u64>; 4];
+type Lanes = [Option<u128>; 4];
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 struct Linear {
     c: i64,
@@ -60,13 +61,22 @@ enum Word {
     #[default]
     Unset,
     Num(Linear),
-    Sum(u64),
+    Sum(u128),
+    // FMOV Xd, Dn. Keep the two 32-bit lanes distinct until the final fold.
+    Halves(u128, u128),
 }
 use Word::*;
 fn zero() -> Word {
     Num(lit(0))
 }
-fn combine(x: u64, y: u64) -> Option<u64> {
+// Lower 64 bits identify input loads. Upper bits mark which loads
+// already contributed a wrapping +1. A shuffle copies both sets.
+fn increment(tokens: u128) -> Option<u128> {
+    let todo = (tokens as u64) & !((tokens >> 64) as u64);
+    if todo.count_ones() != 1 {return None;}
+    Some(tokens | (u128::from(todo) << 64))
+}
+fn combine(x: u128, y: u128) -> Option<u128> {
     (x & y == 0).then_some(x | y)
 }
 impl Word {
@@ -77,10 +87,10 @@ impl Word {
             None
         }
     }
-    fn tokens(self) -> Option<u64> {
+    fn tokens(self, op: Math) -> Option<u128> {
         if let Sum(x) = self {
             Some(x)
-        } else if self == zero() {
+        } else if self == if op == And { Num(lit(-1)) } else { zero() } {
             Some(0)
         } else {
             None
@@ -89,6 +99,7 @@ impl Word {
 }
 #[derive(Clone, Debug)]
 struct Trace {
+    op: Math,
     abi: u8,
     length: Linear,
     cursor: Linear,
@@ -99,8 +110,9 @@ struct Trace {
     stack: Vec<u8>,
 }
 impl Trace {
-    fn new(abi: u8, length: Linear) -> Self {
+    fn new(abi: u8, length: Linear, op: Math) -> Self {
         let mut s = Self {
+            op,
             abi,
             length,
             cursor: lit(0),
@@ -120,9 +132,19 @@ impl Trace {
     fn reg(&self, r: u8) -> Option<Linear> {
         self.regs[r as usize].number()
     }
+    fn eval_word(&self, e: &E) -> Option<Word> {
+        if let RegIn(r) = e { Some(self.regs[*r as usize]) } else { None }
+    }
     fn eval(&self, v: &E, w: u8) -> Option<Word> {
         let result = match v {
-            RegIn(r) => self.regs[*r as usize],
+            RegIn(r) => match self.regs[*r as usize] {
+                Halves(lo, _) if w == 32 => Sum(lo),
+                other => other,
+            },
+            Shift(1, a, n) if w == 64 && **n == K(32) => {
+                let Halves(_, hi) = self.eval_word(a)? else {return None};
+                Sum(hi)
+            }
             Stack(d) if self.abi == 2 && d % 4 == 0 => {
                 match (*d / 4).checked_sub(self.stack.len() as u64)? {
                     1 => Num(Linear { ptr: 1, ..lit(0) }),
@@ -131,11 +153,30 @@ impl Trace {
                 }
             }
             K(n) => Num(lit(if w == 32 { *n as i32 as i64 } else { *n as i64 }).bounded()?),
+            Bin(Add | Inc, l, r) if self.op == Add && w == 32 && **r == K(1)
+                && matches!(self.eval_word(l),Some(Sum(_))) => {
+                Sum(increment(self.eval_word(l)?.tokens(Add)?)?)
+            }
             Bin(Xor, l, r) if l == r => zero(),
             Bin(And, l, r) if l == r => self.eval(l, w)?,
+            Bin(op, l, r) if w == 32 && *op == self.op &&
+                (matches!(self.eval_word(l), Some(Sum(_))) || matches!(self.eval_word(r), Some(Sum(_)))) => {
+                let x = self.eval(l, w)?.tokens(self.op)?;
+                let y = self.eval(r, w)?.tokens(self.op)?;
+                Sum(combine(x,y)?)
+            }
             Bin(And, l, r) => {
                 let a = self.eval(l, w)?.number()?;
-                let b = self.eval(r, w)?.number()?;
+                // A valid &[u32] occupies at most isize::MAX bytes. LLVM
+                // sometimes clears the top 3 bits as well as the low count
+                // bits. Only normalize that mask on the original length.
+                let b = match **r {
+                    K(mask) if self.abi == 0 && w == 64 && a == self.length => {
+                        let low = (1u64 << 61) - 1;
+                        lit(((mask & low) | !low) as i64).bounded()?
+                    }
+                    _ => self.eval(r, w)?.number()?,
+                };
                 if b != lit(b.c) || a.ptr != 0 || a.k != 0 || a.c < 0 {
                     return None;
                 }
@@ -156,8 +197,8 @@ impl Trace {
             Bin(Or, l, r) if **r == K(0) => self.eval(l, w)?,
             Bin(op, l, r) => {
                 let (x, y) = (self.eval(l, w)?, self.eval(r, w)?);
-                if matches!(op, Add) && w == 32 && (matches!(x, Sum(_)) || matches!(y, Sum(_))) {
-                    Sum(combine(x.tokens()?, y.tokens()?)?)
+                if *op == self.op && w == 32 && (matches!(x, Sum(_)) || matches!(y, Sum(_))) {
+                    Sum(combine(x.tokens(self.op)?, y.tokens(self.op)?)?)
                 } else {
                     let (x, y) = (x.number()?, y.number()?);
                     Num(match op {
@@ -182,7 +223,7 @@ impl Trace {
         }
         Some(result)
     }
-    fn load(&mut self, at: Linear) -> Option<u64> {
+    fn load(&mut self, at: Linear) -> Option<u128> {
         if self.used >= 60
             || at.ptr != 1
             || at
@@ -193,7 +234,7 @@ impl Trace {
         {
             return None;
         }
-        let bit = 1u64 << self.used;
+        let bit = 1u128 << self.used;
         self.used += 1;
         self.cursor = self.cursor.offset(4)?;
         Some(bit)
@@ -208,7 +249,13 @@ impl Trace {
     fn instruction(&mut self, i: &Inst) -> Option<()> {
         if let Some(op) = i.vector {
             match op {
-                Zero(d) => self.v[d as usize] = [Some(0); 4],
+                LaneOp::Ones(d) if self.op == Add => self.v[d as usize] = [Some(u128::MAX);4],
+                LaneOp::Subtract(d,l,r) if self.op == Add && self.v[r as usize] == [Some(u128::MAX);4] => {
+                    let x = self.v[l as usize];
+                    self.v[d as usize] = std::array::from_fn(|j|increment(x[j]?));
+                }
+                LaneOp::Ones(d) if self.op == And => self.v[d as usize] = [Some(0); 4],
+                Zero(d) if self.op != And => self.v[d as usize] = [Some(0); 4],
                 Load(d, b, off) => self.load_vec(d, self.reg(b)?.offset(off)?)?,
                 Advance(d, b, post) => {
                     let base = self.reg(b)?;
@@ -224,11 +271,25 @@ impl Trace {
                 Indexed(d, b, k, m, off) => {
                     self.load_vec(d, self.reg(b)?.add(self.reg(k)?, m as i64)?.offset(off)?)?
                 }
-                LaneOp::Add(d, l, r) => {
+                LaneOp::Add(d, l, r) | LaneOp::XorLanes(d,l,r,true) | LaneOp::Logic(d,l,r,_) => {
+                    if reduction(op)? != self.op { return None; }
                     let (x, y) = (self.v[l as usize], self.v[r as usize]);
                     self.v[d as usize] = std::array::from_fn(|j| combine(x[j]?, y[j]?));
                 }
-                Horizontal(d, r) => {
+                LaneOp::HighPair(d, r) => {
+                    let v = self.v[r as usize];
+                    self.v[d as usize] = [v[2], v[3], None, None];
+                }
+                LaneOp::LogicPair(d, l, r, _) | LaneOp::XorLanes(d, l, r, false) => {
+                    if reduction(op)? != self.op { return None; }
+                    let (x, y) = (self.v[l as usize], self.v[r as usize]);
+                    self.v[d as usize] = [combine(x[0]?, y[0]?), combine(x[1]?, y[1]?), None, None];
+                }
+                LaneOp::ToPair(d, r) => {
+                    let x = self.v[r as usize];
+                    self.regs[d as usize] = Halves(x[0]?, x[1]?);
+                }
+                Horizontal(d, r) if self.op == Add => {
                     let mut sum = 0;
                     for x in self.v[r as usize] {
                         sum = combine(sum, x?)?
@@ -241,7 +302,7 @@ impl Trace {
                         std::array::from_fn(|j| x[usize::from((imm >> (2 * j)) & 3)]);
                 }
                 Low(d, r) => self.regs[d as usize] = Sum(self.v[r as usize][0]?),
-                Insert(d, r) => self.v[d as usize][0] = Some(self.regs[r as usize].tokens()?),
+                Insert(d, r) => self.v[d as usize][0] = Some(self.regs[r as usize].tokens(self.op)?),
                 _ => return None,
             }
         } else if let Some(l) = i.load {
@@ -256,9 +317,9 @@ impl Trace {
             let slot = &mut self.regs[l.dst as usize];
             *slot = match l.op {
                 None => Sum(token),
-                Some(Math::Add) => {
+                Some(op) if op == self.op => {
                     self.flags = None;
-                    Sum(combine(slot.tokens()?, token)?)
+                    Sum(combine(slot.tokens(self.op)?, token)?)
                 }
                 _ => return None,
             };
@@ -315,6 +376,30 @@ impl Trace {
             _ => return None,
         })
     }
+    // MVN acc followed by SUB acc, inputs, acc is inputs + acc + 1
+    // modulo 2^32. Defer the complement only across independent operations.
+    fn iteration(&mut self, body: &[&Inst]) -> Option<()> {
+        let mut pending = BTreeSet::new();
+        for &i in body {
+            match i.vector {
+                Some(LaneOp::Invert(d, r)) if self.op == Add && d == r => {
+                    if !pending.insert(d) { return None; }
+                    continue;
+                }
+                Some(LaneOp::Subtract(d, l, r)) if pending.remove(&r) => {
+                    if d != r || d == l || pending.contains(&l) { return None; }
+                    let (x, y) = (self.v[l as usize], self.v[r as usize]);
+                    self.v[d as usize] = std::array::from_fn(|j| combine(increment(x[j]?)?, y[j]?));
+                    continue;
+                }
+                Some(LaneOp::Add(d, l, r) | LaneOp::Subtract(d, l, r))
+                    if [d, l, r].iter().any(|r| pending.contains(r)) => return None,
+                _ => (),
+            }
+            self.instruction(i)?;
+        }
+        pending.is_empty().then_some(())
+    }
     fn accelerate(&mut self, body: &[&Inst], group: i64) -> Option<()> {
         // Only a straight-line first loop made of loads, induction
         // arithmetic and lane-wise additions with zero-initialized sums.
@@ -324,6 +409,7 @@ impl Trace {
         let mut accum = BTreeSet::new();
         let mut scratch = BTreeSet::new();
         let mut test = self.clone();
+        let mut flipped = BTreeSet::new();
         for &i in body {
             if !matches!(i.flow, Flow::Next) || i.load.is_some() {
                 return None;
@@ -336,7 +422,7 @@ impl Trace {
                 Some(Indexed(d, ..) | Load(d, ..) | Advance(d, ..)) => {
                     scratch.insert(d);
                 }
-                Some(LaneOp::Add(d, l, r)) => {
+                Some(LaneOp::Add(d,l,r) | LaneOp::XorLanes(d,l,r,true) | LaneOp::Logic(d,l,r,_)) => {
                     if !((d == l && scratch.contains(&r)) || (d == r && scratch.contains(&l)))
                         || self.v[d as usize] != [Some(0); 4]
                     {
@@ -344,11 +430,21 @@ impl Trace {
                     }
                     accum.insert(d);
                 }
+                Some(LaneOp::Invert(d,r)) if d == r && self.op == Add
+                    && self.v[d as usize] == [Some(0);4] => {
+                    flipped.insert(d);
+                }
+                Some(LaneOp::Subtract(d,l,r)) if d == r && flipped.remove(&d)
+                    && scratch.contains(&l) => {
+                    accum.insert(d);
+                }
+                Some(LaneOp::Subtract(d,l,r)) if d == l && accum.contains(&d) &&
+                    !accum.contains(&r) && !scratch.contains(&r) => (),
                 None if matches!(i.action, Action::Assign(..) | Action::Nop) => (),
                 _ => return None,
             }
-            test.instruction(i)?;
         }
+        test.iteration(body)?;
         if !scratch.is_disjoint(&accum) || accum.is_empty() || i64::from(test.used) != group {
             return None;
         }
@@ -366,9 +462,7 @@ impl Trace {
         next.cursor.k = 4 * group;
         next.flags = None;
         let before = next.regs;
-        for &i in body {
-            next.instruction(i)?
-        }
+        next.iteration(body)?;
         for (r, old) in before.into_iter().enumerate() {
             if let Num(a) = old {
                 if next.regs[r] != Num(a.offset(a.k)?) {
@@ -399,8 +493,17 @@ impl Trace {
         Some(())
     }
 }
-fn check(g: &Graph, abi: u8, head: u64, tail: u64, group: i64, length: Linear) -> Option<()> {
-    let mut trace = Trace::new(abi, length);
+fn reduction(lane: LaneOp) -> Option<Math> {
+    match lane {
+        LaneOp::Add(..) => Some(Add),
+        LaneOp::Logic(_,_,_,op) | LaneOp::LogicPair(_,_,_,op) => Some(op),
+        LaneOp::XorLanes(..) => Some(Xor),
+        LaneOp::Subtract(..) => Some(Add),
+        _ => None,
+    }
+}
+fn check(g: &Graph, op: Math, abi: u8, head: u64, tail: u64, group: i64, length: Linear, mapped: bool) -> Option<()> {
+    let mut trace = Trace::new(abi, length, op);
     let mut pc = g.start;
     let mut fast = false;
     for _ in 0..256 {
@@ -430,7 +533,10 @@ fn check(g: &Graph, abi: u8, head: u64, tail: u64, group: i64, length: Linear) -
                 if trace.stack.is_empty()
                     && fast == (length.q != 0)
                     && trace.cursor == lit(0).add(length, 4)?
-                    && trace.regs[0].tokens()? == (1u64 << trace.used) - 1
+                    && trace.regs[0].tokens(op)? == {
+                        let bits = (1u128 << trace.used) - 1;
+                        if mapped { bits | (bits << 64) } else {bits}
+                    }
                 {
                     return Some(());
                 }
@@ -455,7 +561,7 @@ pub(super) fn recover(g: &Graph, abi: u8) -> Option<String> {
             }
         }
     }
-    if g.map.len() > 96 || !g.map.values().any(|i| matches!(i.vector, Some(Zero(_)))) {
+    if g.map.len() > 96 || !g.map.values().any(|i| matches!(i.vector, Some(Zero(_) | LaneOp::Ones(_)))) {
         return None;
     }
     let mut best = None;
@@ -483,10 +589,21 @@ pub(super) fn recover(g: &Graph, abi: u8) -> Option<String> {
     if !matches!(group, 4 | 8 | 16 | 32) {
         return None;
     }
+    let op = g.map.range(head..tail).find_map(|(_,i)| reduction(i.vector?))?;
+    let mapped = op == Add && g.map.range(head..tail)
+        .any(|(_,i)|matches!(i.vector,Some(LaneOp::Subtract(..))));
     for r in 0..group {
         for q in [0, group] {
-            check(g, abi, head, tail, group, Linear { q, ..lit(r) })?;
+            check(g, op, abi, head, tail, group, Linear { q, ..lit(r) }, mapped)?;
         }
     }
-    Some("(data: &[u32]) -> u32 {\n    data.iter().copied().fold(0, u32::wrapping_add)\n}\n".into())
+    let fold = match op {
+        Add if mapped => "data.iter().map(|&item| item.wrapping_add(1)).fold(0, u32::wrapping_add)",
+        Add => "data.iter().copied().fold(0, u32::wrapping_add)",
+        Xor => "data.iter().fold(0, |acc, &item| acc ^ item)",
+        And => "data.iter().fold(u32::MAX, |acc, &item| acc & item)",
+        Or => "data.iter().fold(0, |acc, &item| acc | item)",
+        _ => return None,
+    };
+    Some(format!("(data: &[u32]) -> u32 {{\n    {fold}\n}}\n"))
 }

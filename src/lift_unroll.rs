@@ -69,11 +69,31 @@ fn repeated(expr: &E, runs: u64, bytes: bool) -> Option<E> {
     }
     Some(value)
 }
+// Associativity of wrapping addition permits LLVM to move a constant
+// out of each scalar step and add the combined bias once per group.
+fn additive_terms(x: &E) -> (u32, Vec<&E>) {
+    fn collect<'a>(x: &'a E, sum: &mut u32, terms: &mut Vec<&'a E>) {
+        match x {
+            Bin(Add,a,b) => {collect(a,sum,terms);collect(b,sum,terms);}
+            Bin(Sub,a,b) if matches!(**b,K(_)) => {
+                collect(a,sum,terms);
+                if let K(n)=**b {*sum=sum.wrapping_sub(n as u32);}
+            }
+            K(k)=>*sum=sum.wrapping_add(*k as u32),
+            _=>terms.push(x),
+        }
+    }
+    let mut terms=Vec::new();
+    let mut sum=0u32;
+    collect(x,&mut sum,&mut terms);
+    terms.sort_unstable();
+    (sum,terms)
+}
 fn compare(s: &State, a: E, b: E) -> Option<()> {
     let x = &s.flags.as_ref()?.1;
     (*x == binary(Sub, a.clone(), b.clone()) || *x == binary(Sub, b, a)).then_some(())
 }
-fn inner(g: &Graph, from: u64, to: u64, s: &mut State, bytes: Option<(u8, u64)>) -> Option<E> {
+fn inner(g: &Graph, from: u64, to: u64, s: &mut State, bytes: Option<(u8, u64)>, result: u8) -> Option<E> {
     let mut reads = 0;
     s.flags = None;
     for (&at, i) in g.map.range(from..to) {
@@ -84,7 +104,7 @@ fn inner(g: &Graph, from: u64, to: u64, s: &mut State, bytes: Option<(u8, u64)>)
             let (idx, width) = bytes?;
             if !matches!(load.bits, 8 | 16 | 32)
                 || u64::from(load.bits / 8) != width
-                || load.op.is_some()
+                || (load.op.is_some() && load.bits != 32)
                 || load.pair.is_some()
                 || load.post != 0
                 || load.offset != (reads * width) as i64
@@ -97,7 +117,16 @@ fn inner(g: &Graph, from: u64, to: u64, s: &mut State, bytes: Option<(u8, u64)>)
             {
                 return None;
             }
-            s.regs[load.dst as usize] = Some(Local(2, reads as u8));
+            let item = Local(2, reads as u8);
+            let value = if let Some(op) = load.op {
+                let x = s.get(load.dst)?;
+                if !matches!(op, Add | Sub | Xor | And | Or)
+                    || !only_locals(&x, &[VALUE, Local(2,0), Local(2,1), Local(2,2), Local(2,3),
+                        Local(2,4), Local(2,5), Local(2,6)]) {return None;}
+                s.flags = None;
+                simplify(op,x,item,32)
+            } else {item};
+            s.regs[load.dst as usize] = Some(value);
             reads += 1;
         } else {
             if let Action::Assign(_, w, ref e, _) = i.action {
@@ -138,7 +167,7 @@ fn inner(g: &Graph, from: u64, to: u64, s: &mut State, bytes: Option<(u8, u64)>)
     if bytes.is_some() && reads == 0 {
         return None;
     }
-    s.get(0)
+    s.get(result)
 }
 fn cleared() -> State {
     let mut s = State::new(1, 32);
@@ -190,16 +219,24 @@ pub(super) fn slice(g: &Graph) -> Option<String> {
     let rem = binary(And, Arg(1), K(runs - 1));
     let full = binary(And, Arg(1), K(!(runs - 1)));
     let mut small_state = s.clone();
-    before(g, small, rest, &mut small_state)?;
+    // Some optimizers share the remainder guard between short and full paths.
+    // The short path reaches it with 0 < len < runs and rem == len.
+    if before(g, small, rest, &mut small_state).is_none() {
+        small_state = s.clone();
+        before(g, small, after, &mut small_state)?;
+        let (_, go) = tail(g, after, &mut small_state, &rem)?;
+        before(g, go, rest, &mut small_state)?;
+    }
     before(g, big, head, &mut s)?;
-    if s.get(0)? != K(seed) || s.get(ix)? != K(0) || s.get(first.base)? != Arg(0) {
+    let acc = (0..16).find(|&r| r != ix && r != first.base && s.get(r) == Some(K(seed)))?;
+    if s.get(ix)? != K(0) || s.get(first.base)? != Arg(0) {
         return None;
     }
     let limit = position(&s, &full)?;
     let remainder = position(&s, &rem)?;
     let mut group = cleared();
     for (r, value) in [
-        (0, VALUE),
+        (acc, VALUE),
         (first.base, Arg(0)),
         (ix, AT),
         (limit, LEFT),
@@ -209,7 +246,7 @@ pub(super) fn slice(g: &Graph) -> Option<String> {
             return None;
         }
     }
-    let got = inner(g, head, last, &mut group, Some((ix, scale)))?;
+    let got = inner(g, head, last, &mut group, Some((ix, scale)), acc)?;
     if group.get(ix)? != plus(AT, runs)
         || group.get(limit)? != LEFT
         || group.get(first.base)? != Arg(0)
@@ -220,7 +257,7 @@ pub(super) fn slice(g: &Graph) -> Option<String> {
     compare(&group, plus(AT, runs), LEFT)?;
     // The full loop has ended. The only live outputs are these invariants.
     let mut out = cleared();
-    out.regs[0] = Some(VALUE);
+    out.regs[acc as usize] = Some(VALUE);
     out.regs[ix as usize] = Some(full.clone());
     out.regs[first.base as usize] = Some(Arg(0));
     out.regs[remainder as usize] = Some(rem.clone());
@@ -249,7 +286,13 @@ pub(super) fn slice(g: &Graph) -> Option<String> {
             return None;
         }
     }
-    let raw = inner(g, rest, end, &mut one, Some((k, stride)))?;
+    // A second register may carry the accumulator into the scalar tail.
+    // The short path and bulk exit must agree, as must every iteration.
+    let alias = acc != 0 && out.get(acc) == Some(VALUE)
+        && small_state.get(acc) == Some(K(seed)) && one.regs[acc as usize].is_none();
+    if alias { one.regs[acc as usize] = Some(VALUE); }
+    let raw = inner(g, rest, end, &mut one, Some((k, stride)), 0)?;
+    if alias && one.get(acc)? != raw { return None; }
     if one.get(k)? != plus(AT, 1)
         || one.get(l.base)? != Arg(0)
         || one.get(remainder)? != LEFT
@@ -262,7 +305,7 @@ pub(super) fn slice(g: &Graph) -> Option<String> {
         &|v| Some(if *v == Local(2, 0) { ITEM } else { v.clone() }),
         32,
     )?;
-    if !only_locals(&expr, &[VALUE, ITEM]) || got != repeated(&expr, runs, true)? {
+    if !only_locals(&expr, &[VALUE, ITEM]) || additive_terms(&got) != additive_terms(&repeated(&expr, runs, true)?) {
         return None;
     }
     let mut p = printer();
@@ -363,7 +406,7 @@ pub(super) fn grid(g: &Graph) -> Option<String> {
     let limit = position(&s, &full)?;
     s.regs[col as usize] = Some(AT);
     let before_group = s.clone();
-    let got = inner(g, head, last, &mut s, None)?;
+    let got = inner(g, head, last, &mut s, None, 0)?;
     let advanced = plus(AT, runs);
     compare(&s, advanced.clone(), full.clone())?;
     if s.get(col)? != advanced || s.get(limit)? != full {
@@ -421,7 +464,7 @@ pub(super) fn grid(g: &Graph) -> Option<String> {
     s.regs[count as usize] = Some(LEFT);
     s.regs[col as usize] = Some(AT);
     let prev = s.clone();
-    let expr = inner(g, rest, end, &mut s, None)?;
+    let expr = inner(g, rest, end, &mut s, None, 0)?;
     if !only_locals(&expr, &[ROW, AT, VALUE])
         || got != repeated(&expr, runs, false)?
         || s.get(col)? != plus(AT, 1)

@@ -2,6 +2,8 @@
 //! printf-family call per iteration. No dependence on symbol names for the
 //! helper, absolute file offsets, a canned loop count or a particular format.
 use super::*;
+#[path = "lift_cli.rs"]
+mod cli;
 use plain::E::{self, Bin, RegIn, K};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -13,12 +15,22 @@ enum Value {
     Index,
     Successor,
     Output,
+    Computed(usize),
+    Argc,
+    Argv,
+    Argument(usize),
+    Handle,
+    InputByte,
+    ArgBytes(usize),
 }
 use Value::*;
 
 // Reconstruct the Rust literal, escaping both Rust syntax and format braces.
 // Unrecognized conversions, widths, missing arguments or invalid text fail.
 fn print_statement(fmt: &str, values: &[Value]) -> Option<String> {
+    format_output(fmt, values, true)
+}
+fn format_output(fmt: &str, values: &[Value], require_output: bool) -> Option<String> {
     let (mac, s) = if let Some(line) = fmt.strip_suffix('\n') {
         ("println", line)
     } else {
@@ -47,6 +59,7 @@ fn print_statement(fmt: &str, values: &[Value]) -> Option<String> {
                         used = true;
                         "value".to_owned()
                     }
+                    Computed(k) if !require_output => format!("value_{k}"),
                     Number(x) => format!("{}u32", *x as u32),
                     _ => return None,
                 };
@@ -65,9 +78,10 @@ fn print_statement(fmt: &str, values: &[Value]) -> Option<String> {
             _ => pattern.push(c),
         }
     }
-    used.then(|| format!("{mac}!({pattern:?}{list});"))
+    (used || !require_output).then(|| format!("{mac}!({pattern:?}{list});"))
 }
 
+#[derive(Clone)]
 struct State {
     arm: bool,
     cdecl: bool,
@@ -128,7 +142,7 @@ impl State {
             _ => return None,
         };
         match (w, v) {
-            (_, Unknown) | (32, Address(_)) => None,
+            (_, Unknown) | (32, Address(_) | Argument(_) | Handle | Argv) => None,
             (32, Number(k)) => Some(Number(k as u32 as u64)),
             (32 | 64, _) => Some(v),
             _ => None,
@@ -315,6 +329,9 @@ pub(super) fn recover(b: &BinaryInfo, plan: &Plan, f: &Function) -> Option<Launc
         return None;
     }
     let g = decode(&im, f).ok()?;
+    if let Some(main) = cli::recover(&im, &g) {
+        return Some(main);
+    }
     let code: Vec<_> = g.map.iter().collect();
     if code.len() > 120
         || !matches!(code.last()?.1.flow, Flow::Return)
@@ -324,7 +341,7 @@ pub(super) fn recover(b: &BinaryInfo, plan: &Plan, f: &Function) -> Option<Launc
         return None;
     }
     if !code.iter().any(|(_, i)| matches!(i.flow, Flow::Branch(..))) {
-        return puts_main(&im, &g);
+        return console_main(&im, plan, &g);
     }
     let branch = code
         .iter()
@@ -476,43 +493,108 @@ pub(super) fn recover(b: &BinaryInfo, plan: &Plan, f: &Function) -> Option<Launc
     })
 }
 
-// A straight-line sequence of puts calls with a checked read-only argument.
-// No format interpolation from the input. Preserve literal braces and quotes.
-fn puts_main(im: &Image, g: &Graph) -> Option<Launcher> {
+// Straight-line console programs. Imported functions are resolved via
+// relocations. Local calls must have an independently recovered pure scalar
+// body and constant or previously computed u32 arguments.
+fn console_main(im: &Image, plan: &Plan, g: &Graph) -> Option<Launcher> {
     let mut s = State::new(im.abi);
     let mut body = String::new();
-    let mut count = 0;
+    let mut helper = String::new();
+    let mut known = BTreeSet::new();
+    let (mut output, mut computed) = (0, 0usize);
     for i in g.map.values() {
         match i.flow {
             Flow::Call(t) => {
                 if !matches!(i.action, Action::Nop)
-                    || im.import_target(t, i)?.0 != "puts"
+                    || !i.text.is_empty()
                     || s.arm && !s.saved.values().any(|&r| r == 30)
                     || im.abi == 1 && s.sp.rem_euclid(16) != 8
                 {
                     return None;
                 }
-                let p = match s.args()[0] {
-                    Address(p) => p,
-                    Number(p) if read(&im.b.data, 16, 2) == Some(2) => p,
-                    _ => return None,
-                };
-                let text = im.readonly_string(p)?.replace('{', "{{").replace('}', "}}");
-                writeln!(body, "    println!({text:?});").ok()?;
-                s.kill_callers();
-                count += 1;
+                let args = s.args();
+                if let Some((name, _)) = im.import_target(t, i) {
+                    let pos = match name {
+                        "puts" | "printf" => 0,
+                        "__printf_chk" if matches!(args[0], Number(0..=3)) => 1,
+                        _ => return None,
+                    };
+                    let at = match args[pos] {
+                        Address(p) => p,
+                        Number(p) if read(&im.b.data, 16, 2) == Some(2) => p,
+                        _ => return None,
+                    };
+                    let fmt = im.readonly_string(at)?;
+                    if name == "puts" {
+                        let text = fmt.replace('{', "{{").replace('}', "}}");
+                        writeln!(body, "    println!({text:?});").ok()?;
+                    } else {
+                        if im.abi == 1 && s.regs[0] != Number(0) {
+                            return None;
+                        }
+                        let line = format_output(fmt, &args[pos + 1..], false)?;
+                        writeln!(body, "    {line}").ok()?;
+                    }
+                    output += 1;
+                    s.kill_callers();
+                } else {
+                    let f = im.b.funcs.iter().find(|f| f.address == t)?;
+                    let name = ident(f);
+                    if name == "main" || im.b.funcs.iter().filter(|x| ident(x) == name).count() != 1
+                    {
+                        return None;
+                    }
+                    let code = clean(plan, f)?;
+                    let params = code
+                        .lines()
+                        .next()?
+                        .strip_prefix(&format!("pub fn {name}("))?
+                        .strip_suffix(") -> u32 {")?;
+                    let mut values = vec![];
+                    if !params.is_empty() {
+                        for (idx, param) in params.split(',').enumerate() {
+                            if !param.trim().ends_with(": u32") {
+                                return None;
+                            }
+                            values.push(match args.get(idx)? {
+                                Number(n) => format!("{}u32", *n as u32),
+                                Computed(k) => format!("value_{k}"),
+                                _ => return None,
+                            })
+                        }
+                    }
+                    if code.contains("unsafe")
+                        || code.contains("println!")
+                        || code.contains("print!")
+                        || clean_bundle(plan, im.b, f)? != code
+                    {
+                        return None;
+                    }
+                    if known.insert(t) {
+                        writeln!(helper, "{code}").ok()?;
+                    }
+                    computed += 1;
+                    writeln!(
+                        body,
+                        "    let value_{computed} = self::{name}({});",
+                        values.join(", ")
+                    )
+                    .ok()?;
+                    s.kill_callers();
+                    s.regs[0] = Computed(computed);
+                }
             }
             Flow::Return
-                if s.sp == 0 && s.saved.is_empty() && s.regs[0] == Number(0) && count != 0 =>
+                if s.sp == 0 && s.saved.is_empty() && s.regs[0] == Number(0) && output != 0 =>
             {
                 return Some(Launcher {
-                    helper: String::new(),
+                    helper,
                     entry: format!("pub fn main() -> i32 {{\n{body}    0\n}}\n"),
                     body,
-                    detail: format!("{count} constant puts calls"),
+                    detail: format!("{computed} scalar calls, {output} print calls"),
                 })
             }
-            Flow::Next => s.step(i, false, count != 0)?,
+            Flow::Next => s.step(i, false, output != 0 || computed != 0)?,
             _ => return None,
         }
     }

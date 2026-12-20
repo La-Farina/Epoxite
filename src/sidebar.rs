@@ -66,11 +66,11 @@ impl App {
         {
             let f = &bin.funcs[i];
             let line = r.y + 1 + row;
-            let name = self
+            let name = self.ui.labels.get(&f.address).cloned().or_else(||self
                 .ui
                 .aliases
                 .get(&f.address)
-                .map(|s| format!("~{s}"))
+                .map(|s| format!("~{s}")))
                 .unwrap_or_else(|| f.name.clone());
             let current = i == self.func_index;
             if current {

@@ -293,6 +293,9 @@ pub(super) fn one(im: &Image, pc: u64, b: &[u8], facts: &Facts) -> Option<Inst> 
             match op {
                 0x8d => {
                     let Mem(ref a) = m else { return None };
+                    if let Some((base,None,disp))=c.load_address {
+                        i.lea_step=Some((r,base,disp,w));
+                    }
                     i.put(&Reg(r), w, a.clone());
                     if w == 32 {
                         if let Some((base, index, disp)) = c.load_address {
@@ -317,6 +320,13 @@ pub(super) fn one(im: &Image, pc: u64, b: &[u8], facts: &Facts) -> Option<Inst> 
                         i.known = Some((r, x));
                     } else {
                         i.put(&Reg(r), n, m.read(n))
+                    }
+                }
+            }
+            if n == 8 {
+                if let Reg(q) = m {
+                    if c.rex != 0 || (q < 4 && r < 4) {
+                        i.byte_copy = Some(if op == 0x88 { (q,r) } else { (r,q) });
                     }
                 }
             }
@@ -426,6 +436,8 @@ pub(super) fn one(im: &Image, pc: u64, b: &[u8], facts: &Facts) -> Option<Inst> 
             if k == 7 {
                 if let Some((base, None, off)) = c.load_address {
                     i.cmp_mem = Some((base, off, n, x & (u64::MAX >> (64 - n))))
+                } else if let Some((base,Some((ix,scale)),off))=c.load_address {
+                    i.indexed_cmp=Some((base,ix,scale,off,n,x & (u64::MAX >> (64 - n))))
                 }
             }
             math(&mut i, k, m, n, imm(x))?
@@ -451,7 +463,12 @@ pub(super) fn one(im: &Image, pc: u64, b: &[u8], facts: &Facts) -> Option<Inst> 
                 return None;
             }
             match k {
-                0 => i.calc(And, &Discard, n, m.read(n), c.immediate(n)?, true),
+                0 => {
+                    let value = c.take((n.min(32)/8) as usize)?;
+                    let value = if n==64 {value as i32 as u64} else {value};
+                    if let Reg(r)=&m { i.tested_bits=Some((*r,value)); }
+                    i.calc(And, &Discard, n, m.read(n), imm(value), true)
+                },
                 2 => i.put(&m, n, format!("!({})", m.read(n))),
                 3 => i.calc(Sub, &m, n, imm(0), m.read(n), true),
                 4..=7 if n >= 16 => {
@@ -537,7 +554,12 @@ pub(super) fn one(im: &Image, pc: u64, b: &[u8], facts: &Facts) -> Option<Inst> 
                 2 | 4 => {
                     let t = match m {
                         Reg(r) => {
-                            let expected = facts[r as usize]?;
+                            let Some(expected)=facts[r as usize] else {
+                                let op = if k == 2 {"call"} else {"jump"};
+                                i.flow=Flow::Stop(format!("unresolved indirect {op} via register {r} at {pc:#x}"));
+                                i.next=c.next();
+                                return (c.idx <= 15).then_some(i);
+                            };
                             i.indirect = Some(r);
                             i.line(format!("if s.r[{r}]!={expected} {{return Err(\"unexpected call target\")}}"));
                             expected
@@ -649,6 +671,7 @@ pub(super) fn one(im: &Image, pc: u64, b: &[u8], facts: &Facts) -> Option<Inst> 
                 }
                 0xaf => {
                     let (r, m) = c.rm()?;
+                    if w == 32 && matches!(m, Mem(_)) { i.load = c.load(r, w, Some(Mul)); }
                     i.calc(Mul, &Reg(r), w, reg(r), m.read(w), true)
                 }
                 0xb6 | 0xb7 | 0xbe | 0xbf => {
@@ -713,6 +736,12 @@ pub(super) fn one(im: &Image, pc: u64, b: &[u8], facts: &Facts) -> Option<Inst> 
                     i.put(&Reg(r), w, format!("({}).count_ones() as u64", m.read(w)));
                     i.line("s.valid=0;".into())
                 }
+                0x76 if small && !rep => {
+                    let (r, Reg(q)) = c.rm()? else { return None };
+                    if q != r { return None; }
+                    i.vector = Some(LaneOp::Ones(r));
+                    i.line(format!("s.v[{r}] = [u32::MAX; 4];"));
+                }
                 0x10 | 0x11 | 0x28 | 0x29 | 0x57 | 0x54 | 0x56 | 0x6f | 0x7f | 0x70 | 0xfe
                 | 0xfa | 0xef | 0xdb | 0xeb | 0x7e | 0x6e
                     if small || rep || second <= 0x57 =>
@@ -769,6 +798,9 @@ pub(super) fn one(im: &Image, pc: u64, b: &[u8], facts: &Facts) -> Option<Inst> 
                             },
                             (0xef, Reg(q)) if r == *q => Some(LaneOp::Zero(r)),
                             (0xef, Reg(q)) => Some(LaneOp::XorLanes(r, r, *q, true)),
+                            (0xdb, Reg(q)) => Some(LaneOp::Logic(r, r, *q, And)),
+                            (0xeb, Reg(q)) => Some(LaneOp::Logic(r, r, *q, Or)),
+                            (0xfa, Reg(q)) if small => Some(LaneOp::Subtract(r,r,*q)),
                             (0xfe, Reg(q)) if small => Some(LaneOp::Add(r, r, *q)),
                             (0x70, Reg(q)) if small => Some(LaneOp::Shuffle(r, *q, shuffle)),
                             _ => None,

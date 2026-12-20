@@ -32,11 +32,18 @@ impl Expr {
         Self { code: value.to_string(), arguments: 0, bits, constant: Some(value as u64) }
     }
 
+    fn receiver(&self) -> String {
+        if self.code.parse::<i64>().is_ok() {
+            format!("{}i{}", self.code, self.bits)
+        } else {
+            self.code.clone()
+        }
+    }
     fn binary(&self, rhs: &Self, operation: &str) -> Option<Self> {
         if self.bits != rhs.bits { return None; }
         let text = match operation {
-            "add" | "sub" | "mul" => format!("({}).wrapping_{}({})", self.code, operation, rhs.code),
-            "sdiv" => format!("if ({}) == 0 {{ 0 }} else {{ ({}).wrapping_div({}) }}", rhs.code, self.code, rhs.code),
+            "add" | "sub" | "mul" => format!("({}).wrapping_{}({})", self.receiver(), operation, rhs.code),
+            "sdiv" => format!("if ({}) == 0 {{ 0 }} else {{ ({}).wrapping_div({}) }}", rhs.code, self.receiver(), rhs.code),
             "udiv" => {
                 let (u, s) = if self.bits == 32 { ("u32", "i32") } else { ("u64", "i64") };
                 format!("if ({}) == 0 {{ 0 }} else {{ (({} as {u}) / ({} as {u})) as {s} }}",

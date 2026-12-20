@@ -1,0 +1,121 @@
+frame_ticks	numeric	fn(u32) -> u32	numbers
+pixel_row	numeric	fn(u32) -> u32	numbers
+align_row	numeric	fn(u32) -> u32	numbers
+expand_channel	numeric	fn(u32) -> u32	numbers
+flip_alpha	numeric	fn(u32) -> u32	numbers
+show_cost	numeric	fn(u32) -> u32	numbers
+offset_id	numeric	fn(u32) -> u32	numbers
+rotate_color	numeric	fn(u32) -> u32	numbers
+network_order	numeric	fn(u32) -> u32	numbers
+bit_total	numeric	fn(u32) -> u32	numbers
+lowest_bit	numeric	fn(u32) -> u32	numbers
+upper_limit	numeric	fn(u32) -> u32	numbers
+row_block	numeric	fn(u32) -> u32	numbers
+clock_minute	numeric	fn(u32) -> u32	numbers
+brightness	numeric	fn(u32) -> u32	numbers
+low_nibble	numeric	fn(u32) -> u32	numbers
+dispatch	numeric	fn(u32) -> u32	numbers
+distance_from_mid	numeric	fn(u32) -> u32	numbers
+combine_ids	pairs	fn(u32, u32) -> u32	pairs
+add_offset	pairs	fn(u32, u32) -> u32	pairs
+remaining	pairs	fn(u32, u32) -> u32	pairs
+count_pixels	pairs	fn(u32, u32) -> u32	pairs
+selected_mask	pairs	fn(u32, u32) -> u32	pairs
+flag_union	pairs	fn(u32, u32) -> u32	pairs
+swap_lane	pairs	fn(u32, u32) -> u32	pairs
+center	pairs	fn(u32, u32) -> u32	pairs
+next_frame	pairs	fn(u32, u32) -> u32	pairs
+scale_up	pairs	fn(u32, u32) -> u32	pairs
+choose_small	pairs	fn(u32, u32) -> u32	pairs
+order_gap	pairs	fn(u32, u32) -> u32	pairs
+long_side	pairs	fn(u32, u32) -> u32	pairs
+modulo_cell	pairs	fn(u32, u32) -> u32	pairs
+tile_index	pairs	fn(u32, u32) -> u32	pairs
+alarm	conditions	fn(u32) -> bool	numbers
+is_dash	conditions	fn(u32) -> bool	numbers
+is_even	conditions	fn(u32) -> bool	numbers
+is_empty_id	conditions	fn(u32) -> bool	numbers
+in_window	conditions	fn(u32) -> bool	numbers
+single_bit	conditions	fn(u32) -> bool	numbers
+is_weekday	conditions	fn(u32) -> bool	numbers
+is_aligned	conditions	fn(u32) -> bool	numbers
+is_nonzero	conditions	fn(u32) -> bool	numbers
+comes_after	conditions	fn(i32, i32) -> bool	signed
+can_fit	conditions	fn(i32, i32) -> bool	signed
+is_distinct	conditions	fn(i32, i32) -> bool	signed
+opposite_signs	conditions	fn(i32, i32) -> bool	signed
+same_side	conditions	fn(i32, i32) -> bool	signed
+tool_mode	dispatch	fn(u32) -> u32	numbers
+unit_width	dispatch	fn(u32) -> u32	numbers
+grade	dispatch	fn(u32) -> u32	numbers
+status_icon	dispatch	fn(u32) -> u32	numbers
+mode_mask	dispatch	fn(u32) -> u32	numbers
+raster_step	dispatch	fn(u32) -> u32	numbers
+change_case	dispatch	fn(u32) -> u32	numbers
+sign_palette	dispatch	fn(u32) -> u32	numbers
+next_ticket	optional	fn(u32) -> Option<u32>	numbers
+prior_row	optional	fn(u32) -> Option<u32>	numbers
+valid_port	optional	fn(u32) -> Option<u32>	numbers
+nonempty	optional	fn(u32) -> Option<u32>	numbers
+image_area	optional	fn(u32) -> Option<u32>	numbers
+one_hot	optional	fn(u32) -> Option<u32>	numbers
+accept_speed	results	fn(u32) -> Result<u32,u32>	numbers
+accept_key	results	fn(u32) -> Result<u32,u32>	numbers
+parse_digit	results	fn(u32) -> Result<u32,u32>	numbers
+decrement	results	fn(u32) -> Result<u32,u32>	numbers
+has_tab	byte_search	fn(&[u8]) -> bool	bytes
+no_spaces	byte_search	fn(&[u8]) -> bool	bytes
+below_ascii	byte_search	fn(&[u8]) -> bool	bytes
+has_control	byte_search	fn(&[u8]) -> bool	bytes
+all_large	byte_search	fn(&[u8]) -> bool	bytes
+is_header	byte_search	fn(&[u8]) -> bool	bytes
+ends_crlf	byte_search	fn(&[u8]) -> bool	bytes
+is_config	byte_search	fn(&[u8]) -> bool	bytes
+is_ping	byte_search	fn(&[u8]) -> bool	bytes
+is_shebang	byte_search	fn(&[u8]) -> bool	bytes
+strict_utf8	byte_search	fn(&[u8]) -> bool	bytes
+has_marker	byte_search	fn(&[u8]) -> bool	bytes
+separator	byte_search	fn(&[u8]) -> Option<usize>	bytes
+last_slash	byte_search	fn(&[u8]) -> Option<usize>	bytes
+first_char	access	fn(&[u8]) -> Option<u8>	bytes
+last_char	access	fn(&[u8]) -> Option<u8>	bytes
+fourth_char	access	fn(&[u8]) -> Option<u8>	bytes
+greatest_char	access	fn(&[u8]) -> Option<u8>	bytes
+final_item	access	fn(&[u32]) -> Option<u32>	words
+middle	access	fn(&[u32]) -> Option<u32>	words
+minimum	access	fn(&[u32]) -> Option<u32>	words
+too_loud	word_search	fn(&[u32]) -> bool	words
+all_positive	word_search	fn(&[u32]) -> bool	words
+has_key	word_search	fn(&[u32]) -> bool	words
+ordered	word_search	fn(&[u32]) -> bool	words
+channel_mask	iterators	fn(&[u32]) -> u32	words
+row_squares	iterators	fn(&[u32]) -> u32	words
+total_even	iterators	fn(&[u32]) -> u32	words
+running_total	iterators	fn(&[u32]) -> u32	words
+cumulative	iterators	fn(&[u32]) -> u32	words
+row_cost	iterators	fn(&[u32]) -> u32	words
+common_bits	iterators	fn(&[u32]) -> u32	words
+max_height	iterators	fn(&[u32]) -> u32	words
+descending	iterators	fn(&[u32]) -> u32	words
+first_six	iterators	fn(&[u32]) -> u32	words
+tab_width	iterators	fn(&[u8]) -> u32	bytes
+weighted	iterators	fn(&[u8]) -> u32	bytes
+byte_total	iterators	fn(&[u8]) -> u32	bytes
+high_bytes	iterators	fn(&[u8]) -> u32	bytes
+palette	collections	fn() -> Vec<u32>	none
+offsets	collections	fn() -> Vec<u32>	none
+stride_table	collections	fn() -> Vec<u32>	none
+magic_bytes	collections	fn() -> Vec<u8>	none
+grey_ramp	collections	fn() -> Vec<u8>	none
+remove_spaces	collections	fn(&[u8]) -> Vec<u8>	bytes
+flip_case	collections	fn(&[u8]) -> Vec<u8>	bytes
+reverse_copy	collections	fn(&[u8]) -> Vec<u8>	bytes
+title	strings	fn() -> String	none
+unit_label	strings	fn() -> String	none
+multiline	strings	fn() -> String	none
+prompt	strings	fn() -> &'static str	none
+short_help	strings	fn() -> &'static str	none
+levels	loops	fn(u32) -> u32	small
+count_tiles	loops	fn(u32) -> u32	small
+choose_width	loops	fn(u32) -> u32	small
+stair_cost	loops	fn(u32) -> u32	small

@@ -55,7 +55,7 @@ fn bytes_equal(v: &E, bytes: &mut BTreeMap<u8, u8>) -> Option<()> {
     }
     Some(())
 }
-fn literal(v: &[u8]) -> String {
+pub(super) fn literal(v: &[u8]) -> String {
     let mut s = String::from("b\"");
     for &b in v {
         for ch in std::ascii::escape_default(b) {
@@ -146,6 +146,19 @@ impl Env {
         self.s.flags = Some((binary(Sub, x.clone(), y.clone()), simplify(Sub, x, y, bits)));
     }
     fn cmp_test(&self, k: u8) -> Option<Test> {
+        // CMN/ADDS x, #c produces carry exactly when x >= 2^32 - c.
+        // On AArch64 LO means no carry. Ignore signed and unrelated flags.
+        if self.s.abi == 0 && self.width == 32 && matches!(k, 2 | 3) {
+            if let Some((Bin(Add, x, c), _)) = &self.s.flags {
+                let K(n @ 1..=0xffff_ffff) = **c else { return None };
+                return Some(Test {
+                    a: (**x).clone(),
+                    b: K((1u64 << 32) - n),
+                    op: if k == 2 { "<" } else { ">=" },
+                    signed: false,
+                });
+            }
+        }
         let t = self.s.test(k)?;
         if self.width != 32 && t.signed && cut(&t.a).is_none() {
             return None;
@@ -170,6 +183,8 @@ struct Pass<'a> {
     slice: bool,
     vector: bool,
     indexed: bool,
+    element: u8,
+    partial_byte: bool,
     stack: bool,
     calls: usize,
 }
@@ -238,13 +253,48 @@ impl Pass<'_> {
             return None;
         }
         if let Some((r, k)) = i.predicate {
-            if r != 0 {
+            // AArch64 CSET writes a complete register. LLVM can schedule
+            // the tag before CSEL consumes the original argument in W0.
+            if r != 0 && abi != 0 {
                 return None;
             }
             let t = s.cmp_test(k)?;
-            s.set(0, Pick(Box::new(t), boxed(K(1)), boxed(K(0))))?;
-            s.tag = true;
+            s.set(r, Pick(Box::new(t), boxed(K(1)), boxed(K(0))))?;
+            if r == 0 {
+                s.tag = true;
+            }
             return Some(());
+        }
+        if abi == 0 {
+            // MOV Wd, Wm is ORR Wd, WZR, Wm. Propagate the expression
+            // stored at CSET time, even if a later comparison changed NZCV.
+            if let Action::Assign(Some(d), 32 | 64, Bin(Or, zero, src), false) = &i.action {
+                if **zero == K(0) && *d != 31 {
+                    if let RegIn(r) = **src {
+                        let Some(value) = s.s.get(r) else {
+                            // A guarded load can leave the payload undefined
+                            // on the None path. Never invent a value for it.
+                            if *d != 1 || r < 8 || s.min != 0 || s.has_index {
+                                return None;
+                            }
+                            s.s.regs[1] = None;
+                            s.second = true;
+                            return Some(());
+                        };
+                        let flag = matches!(&value, Pick(_, one, zero)
+                            if **one == K(1) && **zero == K(0));
+                        if matches!(i.action, Action::Assign(_, 64, ..))
+                            && !flag && !matches!(*d, 1) {
+                            return None;
+                        }
+                        s.set(*d, value)?;
+                        if *d == 0 {
+                            s.tag = flag;
+                        }
+                        return Some(());
+                    }
+                }
+            }
         }
         if let Some((r, v)) = i.byte_constant {
             if r != 0 || v > 1 {
@@ -296,6 +346,10 @@ impl Pass<'_> {
             if l.pair.is_some() || l.post != 0 || l.dst == sp {
                 return None;
             }
+            if abi != 0 && i.text.contains("& !mask(") {
+                if l.bits != 8 || l.op.is_some() { return None; }
+                self.partial_byte = true;
+            }
             let mut v = if l.base == sp {
                 if l.bits != 32 || l.index.is_some() {
                     return None;
@@ -303,8 +357,9 @@ impl Pass<'_> {
                 s.stack(s.sp.checked_add(l.offset)?)?
             } else if let Some((ix, scale)) = l.index {
                 if l.offset != 0
-                    || scale != 4
-                    || l.bits != 32
+                    || !matches!(l.bits, 8 | 16 | 32)
+                    || scale != u64::from(l.bits / 8)
+                    || (self.indexed && self.element != l.bits)
                     || s.s.get(l.base)? != Arg(0)
                     || s.s.get(ix)? != Arg(2)
                     || !s.has_index
@@ -313,11 +368,9 @@ impl Pass<'_> {
                     return None;
                 }
                 self.indexed = true;
+                self.element = l.bits;
                 AT
             } else {
-                if l.bits < 32 && abi != 0 && i.text.contains("& !mask(") {
-                    return None;
-                }
                 self.read_data(s, s.s.get(l.base)?, l.offset, l.bits)?
             };
             if let Some(op) = l.op {
@@ -495,6 +548,19 @@ impl Pass<'_> {
             self.fuel = self.fuel.checked_sub(1)?;
             let i = self.g.map.get(&pc)?;
             match &i.flow {
+                Flow::Next if s.s.abi != 0 && i.predicate.is_some_and(|(r,_)| r != 0) => {
+                    // SETcc into a scratch byte, immediately copied to AL.
+                    let (r,k) = i.predicate?;
+                    let copy = self.g.map.get(&i.next)?;
+                    if !matches!(copy.flow, Flow::Next) || copy.byte_copy != Some((0,r))
+                        || s.s.get(0)? != K(0) || s.paired.is_some() { return None; }
+                    let test = s.cmp_test(k)?;
+                    s.s.regs[r as usize] = None;
+                    s.set(0, Pick(Box::new(test), boxed(K(1)), boxed(K(0))))?;
+                    s.tag = true;
+                    pc = copy.next;
+                    continue;
+                }
                 Flow::Next => self.step(&mut s, i)?,
                 Flow::Call(t) if i.indirect.is_none() => self.call(&mut s, *t)?,
                 Flow::Jump(t) if *t > pc && self.g.map.contains_key(t) => {
@@ -538,7 +604,7 @@ impl Pass<'_> {
                     if s.tag {
                         if let Pick(t, _, _) = v {
                             if let Some(v) = payload.filter(|_| {
-                                !self.slice && !self.vector && !self.stack && self.calls == 0
+                                !self.vector && !self.stack && self.calls == 0
                             }) {
                                 if s.paired.is_some() {
                                     return None;
@@ -695,8 +761,27 @@ impl Pass<'_> {
                     "inferred Result, tag 0 = Ok and 1 = Err",
                 ));
             }
-            if payload.size() < 2 || payload.size() > 32 {
+            if self.slice || self.indexed || self.vector { return None; }
+            if payload.size() > 32 || (payload.size() < 2 && !matches!(payload, Arg(n) if tag.a == Arg(*n))) {
                 return None;
+            }
+            if !tag.signed && tag.op == "<" {
+                if let (K(limit), Bin(Sub, x, k)) = (&tag.b, payload) {
+                    if **x == tag.a && **k == K(*limit) && (1..=u32::MAX as u64).contains(limit) {
+                        let lhs = self.p.value(x, true)?;
+                        let rhs = (1u64 << 32) - *limit;
+                        return Some(("Option<u32>", format!("{lhs}.checked_add({rhs})"),
+                                     "inferred Option, unsigned overflow guard"));
+                    }
+                }
+                if let (K(limit), Bin(Add, x, k)) = (&tag.b, payload) {
+                    if **x == tag.a && matches!(**k,K(v) if v > 0 && v + *limit == 1u64<<32) {
+                        let lhs = self.p.value(x, true)?;
+                        let rhs = self.p.value(k, false)?;
+                        return Some(("Option<u32>", format!("{lhs}.checked_add({rhs})"),
+                                     "inferred Option, unsigned overflow guard"));
+                    }
+                }
             }
             let cond = self.condition(tag)?;
             let val = self.p.value(payload, false)?;
@@ -712,21 +797,31 @@ impl Pass<'_> {
             } else {
                 (flip(t)?, &**b, &**a)
             };
-            if self.indexed
-                && !self.slice
-                && q == (Test {
-                    a: Arg(2),
-                    b: Arg(1),
-                    op: ">=",
-                    signed: false,
-                })
-                && matches!((x, y), (Ret::Flag(false, None), Ret::Flag(true, Some(AT))))
+            // On the failure path the payload is unspecified. On success
+            // both the tag and the exact addressed load must be accounted for.
+            let good = flip(&q)?;
+            let empty = matches!(x, Ret::Flag(false, _))
+                || matches!(x, Ret::Bool(t, None) | Ret::Pair(t, _) if *t == good);
+            let item = match y {
+                Ret::Flag(true, Some(v)) => Some(v),
+                Ret::Pair(t, v) if *t == good => Some(v),
+                _ => None,
+            };
+            if empty && !self.vector && self.indexed && !self.slice && q ==
+                (Test { a: Arg(2), b: Arg(1), op: ">=", signed: false })
+                && item == Some(&AT)
             {
-                return Some((
-                    "Option<u32>",
-                    "data.get(index).copied()".into(),
-                    "bounds-checked u32 lookup, inferred Option",
-                ));
+                let ty = match self.element {
+                    8 => "Option<u8>", 16 => "Option<u16>", 32 => "Option<u32>", _ => return None,
+                };
+                return Some((ty,"data.get(index).copied()".into(),"inferred Option, checked slice lookup"));
+            }
+            if empty && !self.vector && self.slice && !self.indexed && q ==
+                (Test { a: Arg(1), b: K(0), op: "==", signed: false })
+                && item == Some(&Local(2, 0))
+            {
+                return Some(("Option<u8>", "data.first().copied()".into(),
+                             "inferred Option, guarded first byte"));
             }
             if self.slice && !self.vector {
                 if let (Ret::Flag(ok, Some(v)), Ret::Flag(err, Some(w))) = (x, y) {
@@ -841,6 +936,8 @@ pub(super) fn infer(
         slice: false,
         vector,
         indexed: false,
+        element: 0,
+        partial_byte: false,
         stack: false,
         calls: 0,
     };
@@ -852,6 +949,7 @@ pub(super) fn infer(
         return None;
     }
     let (ty, body, note) = pass.result(&r)?;
+    if pass.partial_byte && ty != "Option<u8>" { return None; }
     if body.len() > 1800 {
         return None;
     }
@@ -860,7 +958,7 @@ pub(super) fn infer(
             return None;
         }
         if pass.indexed {
-            "data: &[u32], index: usize".into()
+            format!("data: &[u{}], index: usize", pass.element)
         } else {
             "data: &[u8]".into()
         }

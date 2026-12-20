@@ -3,10 +3,14 @@
 use super::*;
 #[path = "lift_owned.rs"]
 mod owned;
+#[path = "lift_detail.rs"]
+mod detail;
 #[path = "lift_paths.rs"]
 mod paths;
 #[path = "lift_shapes.rs"]
 mod shapes;
+#[path = "lift_forward.rs"]
+mod forward;
 pub(super) fn models(
     b: &BinaryInfo,
     im: &Image,
@@ -20,8 +24,14 @@ pub(super) fn models(
             known.insert(f.address, (ident(f), n));
         }
     }
+    let index = b.funcs.iter().map(|f| (f.address,f)).collect::<BTreeMap<_,_>>();
     let mut pending = Vec::new();
     for (&addr, g) in graphs {
+        if let Some(model)=index.get(&addr).and_then(|f|detail::infer(im,f,g)){
+            out.insert(addr,model);
+            known.remove(&addr);
+            continue;
+        }
         if g.map.len() > 128 {
             continue;
         }
@@ -72,6 +82,7 @@ pub(super) fn models(
             break;
         }
     }
+    forward::infer(b, im.abi, units, graphs, &mut out);
     out
 }
 #[path = "lift_typed.rs"]
@@ -904,6 +915,13 @@ fn reunroll(test: &Test, y: &Tree, n: &Tree, w: u8) -> Option<Tree> {
         _ => return None,
     };
     let Repeat(big, tail) = bulk else { return None };
+    // The short path can rejoin the general remainder check. The outer
+    // guard proves 0 < n < k here, so n & (k-1) cannot be zero.
+    let small = match small {
+        If(z, a, b) if z.a == simplify(And, test.a.clone(), K(k - 1), w) =>
+            zero_guard(z, a, b)?.1,
+        other => other,
+    };
     let Repeat(one, end) = small else { return None };
     if big.stride != k
         || one.stride != 1
@@ -971,6 +989,7 @@ fn normalize(tree: Tree, w: u8) -> Option<Tree> {
     let (zero, hot) = zero_guard(&z, &t, &f)?;
     let Exit(base) = zero else { return None };
     let single = if let If(c, y, n) = hot {
+        if c.a != z.a || !matches!(z.a, Arg(_)) { return None; }
         reunroll(c, y, n, w)?
     } else {
         hot.clone()
@@ -1540,7 +1559,7 @@ fn summary(
     abi: u8,
     known: &BTreeMap<u64, E>,
     mut calls: Option<&mut Calls>,
-    branch: Option<bool>,
+    mut branch: Option<(bool, &mut u64)>,
 ) -> Option<E> {
     if g.map.len() > 96 {
         return None;
@@ -1559,7 +1578,7 @@ fn summary(
     let mut pc = g.start;
     for _ in 0..96 {
         let i = g.map.get(&pc)?;
-        if let Some(zero) = branch {
+        if let Some((base, bound)) = branch.as_mut() {
             match &i.flow {
                 Flow::Jump(t) => {
                     pc = *t;
@@ -1570,10 +1589,17 @@ fn summary(
                         return None;
                     }
                     let test = s.branch(i, c)?;
-                    if test.a != Arg(0) || test.b != K(0) || !matches!(test.op, "==" | "!=") {
-                        return None;
-                    }
-                    pc = if (test.op == "==") == zero {
+                    if test.a != Arg(0) || test.signed { return None; }
+                    let K(k) = test.b else { return None };
+                    let (lo, taken) = match test.op {
+                        "==" | "!=" if k == 0 => (1, test.op == "=="),
+                        "<" | ">=" if k != 0 => (k, test.op == "<"),
+                        "<=" | ">" if k < mask(32) => (k + 1, test.op == "<="),
+                        _ => return None,
+                    };
+                    if **bound != 0 && **bound != lo { return None; }
+                    **bound = lo;
+                    pc = if taken == *base {
                         *t
                     } else {
                         i.next
@@ -1584,7 +1610,7 @@ fn summary(
             }
         }
         if let Flow::Call(t) = i.flow {
-            if !matches!(i.action, Action::Nop) {
+            if i.indirect.is_some() || !matches!(i.action, Action::Nop) {
                 return None;
             }
             let e = if let Some(trace) = calls.as_deref_mut() {

@@ -34,7 +34,7 @@ quit = "q"
 search = "/"
 command_palette = "ctrl+p"
 "#;
-fn config() -> PathBuf {
+pub(crate) fn config() -> PathBuf {
     env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".config"))
@@ -70,20 +70,20 @@ pub(super) fn args() -> Result<Vec<String>, String> {
             println!("{}", settings().display())
         }
         "doctor" => {
-            println!(
-                "TERM {} | config {}",
-                env::var("TERM").unwrap_or_default(),
-                settings().display()
-            );
-            for name in ["stty", "objdump", "rustfmt", "cargo", "rustc"] {
-                println!(
-                    "{name}: {}",
-                    if Command::new(name).arg("--version").output().is_ok() {
-                        "available"
-                    } else {
-                        "missing"
-                    }
-                )
+            let report = || -> io::Result<()> {
+                let mut out = io::stdout().lock();
+                writeln!(out, "Epoxite {} | build {}", crate::VERSION, env!("CARGO_PKG_VERSION"))?;
+                writeln!(out, "TERM {} | config {}", env::var("TERM").unwrap_or_default(), settings().display())?;
+                for name in ["stty", "objdump", "rustfmt", "cargo", "rustc"] {
+                    let available = Command::new(name).arg("--version").output().is_ok();
+                    writeln!(out, "{name}: {}", if available { "available" } else { "missing" })?;
+                }
+                Ok(())
+            };
+            if let Err(e) = report() {
+                if e.kind() != io::ErrorKind::BrokenPipe {
+                    return Err(e.to_string());
+                }
             }
         }
         "verify" => {
@@ -102,6 +102,16 @@ pub(super) fn args() -> Result<Vec<String>, String> {
         }
         "clean"|"readable"|"faithful"=>{a[0]=format!("--{cmd}");return Ok(a);}
         "lift" => { a[0]="--lift-rust".into(); return Ok(a); }
+        "label" => {
+            if a.len()!=4 {return Err("Use epoxite label FILE 0xADDRESS NAME or - to remove".into());}
+            let b=crate::machine::input(path()?,None,0,None).map_err(|e|e.to_string())?;
+            let addr=parse_address(&a[2]).map_err(|e|e.to_string())?;
+            crate::labels::set(&b,addr,&a[3]).map_err(|e|e.to_string())?;
+            println!("Updated local label at {addr:#x}.");
+        }
+        "stats" | "graph" | "explain" | "compare" => {
+            crate::lift::insight::command(&a).map_err(|e| e.to_string())?;
+        }
         "inspect" | "strings" | "coverage" => {
             a[0] = format!("--{cmd}");
             return Ok(a);
@@ -123,7 +133,7 @@ pub(super) fn args() -> Result<Vec<String>, String> {
     Ok(vec!["--desk-done".into()])
 }
 const HOME:&str="Open file   Ctrl+O\nOpen project\nOpen raw bytes\nPaste hex\nPaste bits\nRecent files\nSettings\nKeyboard shortcuts\nQuit";
-const ACTIONS:&str="Open file   Ctrl+O\nOpen project\nOpen raw bytes\nPaste hex\nPaste bits\nRecent files\nGo to line or address   Ctrl+G\nFunctions   f\nNext readable function   .\nPrevious readable function   ,\nToggle readable list   g\nToggle hex grid   x\nStrings\nELF dependencies\nCalls\nRecovery details\nFind in folder   Ctrl+F\nFind references in buffer\nGo to definition\nRename identifier (text)\nReplace all\nMatch bracket\nToggle fold\nToggle line wrap   z\nToggle bookmark\nBookmarks\nComment line\nCompare with generated Rust\nFormat with rustfmt\nCargo check (trusted project only)\nTabs\nBack\nForward\nResize panels\nCycle theme\nSettings\nKeyboard shortcuts\nSave   s\nQuit";
+const ACTIONS:&str="Open file   Ctrl+O\nOpen project\nOpen raw bytes\nPaste hex\nPaste bits\nRecent files\nGo to line or address   Ctrl+G\nFunctions   f\nNext readable function   .\nPrevious readable function   ,\nToggle readable list   g\nToggle hex grid   x\nStrings\nELF dependencies\nCalls\nCall links\nExplain function\nLabel function\nRecovery stats\nRecovery details\nFind in folder   Ctrl+F\nFind references in buffer\nGo to definition\nRename identifier (text)\nReplace all\nMatch bracket\nToggle fold\nToggle line wrap   z\nToggle bookmark\nBookmarks\nComment line\nCompare with generated Rust\nFormat with rustfmt\nCargo check (trusted project only)\nTabs\nBack\nForward\nResize panels\nCycle theme\nSettings\nKeyboard shortcuts\nSave   s\nQuit";
 const HELP:&str="Ctrl+P   Search commands\nCtrl+O   Open file\nCtrl+G   Jump to line or 0x address\nCtrl+F   Search explorer folder\nf        Functions with Rust preview\nTab      Change filter in Functions\n← →      Page the Rust preview\n, .      Previous / next readable function\ng        Toggle readable list\nx        Hex grid / binary bits\nn N      Next / previous Rust search hit\nz        Toggle line wrap in Rust\nv        Binary / assembly\nTab      Next pane\n1 2 3    Assembly / Rust / Files\n! @ #    Fullscreen pane\nh j k l  Move • h/l change ASM function\nEnter    Open, jump to Rust or follow name\nw Esc    Start / stop editing\ns q      Save / quit\n/        Search active pane\n?        Help or search file contents in Files\nc p C    Copy / paste / copy path\nU R      Undo / redo (Ctrl+Z / Ctrl+Y)\nt        Toggle trash\nn N      New file / folder\nd D      Trash / permanent delete in Files\nb        Bookmark line\n[ ]      Back / forward\nDrag     Copy text from one line";
 #[derive(Default)]
 pub(super) struct Desk {
@@ -140,6 +150,7 @@ pub(super) struct Desk {
     pub search: find::Search,
     browser: navigator::Browser,
     pub(super) rust_rows: Vec<rows::Row>,
+    pub(super) labels:BTreeMap<u64,String>,
     pub(super) aliases:BTreeMap<u64,&'static str>,
     pub mouse: bool,
     pub left: usize,
@@ -267,7 +278,7 @@ fn identity(b: &BinaryInfo) -> String {
 fn same_session(b: &BinaryInfo, key: &str) -> bool {
     // The local 1.1c preview also used this cursor and bookmark format. Keep generated-code
     // caches version-specific so that a new release always recomputes them.
-    [env!("CARGO_PKG_VERSION"), "1.1b", "1.1c", "1.1a", "1.0h"].iter().any(|v| identity_for(b, v) == key)
+    [env!("CARGO_PKG_VERSION"), "1.1b", "1.1c", "1.1.0-beta.2", "1.2.0-alpha.1", "1.2.0-alpha.2", "1.2.0-alpha.3", "1.2.0-beta.1", "1.2.0-beta.2", "1.2.0-beta.3", "1.2.0-beta.4", "1.2.0-beta.5", "1.2.0-beta.5+arm64.1", "1.2.0-beta.5+arm64.2", "1.3.0-alpha.1", "1.1a", "1.0h"].iter().any(|v| identity_for(b, v) == key)
 }
 fn identity_for(b: &BinaryInfo, version: &str) -> String {
     let mut h = DefaultHasher::new();
@@ -415,6 +426,7 @@ impl App {
             .map(|(i, f)| (name(f), i))
             .collect();
         self.ui.aliases.clear();
+        self.ui.labels=crate::labels::load(b);
         self.ui.readable = b.funcs.iter().enumerate()
             .filter(|(_, f)| self.ui.stats.get(f.address).0 == "readable")
             .map(|(i, _)| i).collect();
@@ -694,6 +706,16 @@ impl App {
                         self.jump(r)
                     }
                 }
+            }
+            "Function label (- clears)" => {
+                let b=self.bin.as_ref().ok_or(io::Error::other("Open a binary first"))?;
+                let addr=b.funcs.get(self.func_index).ok_or(io::Error::other("No function selected"))?.address;
+                self.ui.labels=crate::labels::set(b,addr,arg.trim())?;
+                self.status=format!("Saved local label change at {addr:#x}");
+            }
+            "Call links" => {
+                let address = arg.split_whitespace().next().ok_or(io::Error::other("Missing address"))?;
+                self.execute("Line or 0x address", address, 0)?;
             }
             "Functions" => {
                 self.focus = Pane::Assembly;
@@ -985,6 +1007,22 @@ impl App {
                 )
             }
             "Functions" => self.browse_functions()?,
+            "Label function" => self.ui.input("Function label (- clears)"),
+            "Call links" | "Explain function" | "Recovery stats" => {
+                let b = self.bin.as_ref().ok_or(io::Error::other("Open a binary first"))?;
+                let addr = b.funcs.get(self.func_index).ok_or(io::Error::other("No function selected"))?.address;
+                if cmd == "Call links" {
+                    let links = crate::lift::insight::neighbors(b,addr);
+                    if links.is_empty() { self.status="No resolved internal calls or callers".into(); }
+                    else { self.ui.show(cmd,links); }
+                } else {
+                    let details = if self.ui.coverage.is_empty() {crate::lift::recover(b,false)?.report}
+                        else {self.ui.coverage.clone()};
+                    let text = if cmd == "Recovery stats" {crate::lift::insight::stats(&details)}
+                        else {crate::lift::insight::explain(b,&details,addr)};
+                    self.ui.menu(cmd,&text);
+                }
+            }
             "Strings" | "Calls" | "Recovery details" => {
                 let b = self
                     .bin
@@ -1307,7 +1345,7 @@ mod tests {
     fn previous_sessions_only_match_the_same_input() {
         let mut b = BinaryInfo::open(Path::new("examples/add.raw"), Some("x86_64"), 0).unwrap();
         assert!(same_session(&b, &identity(&b)));
-        for v in ["1.1b", "1.1c", "1.1a", "1.0h"] {
+        for v in ["1.1b", "1.1c", "1.1.0-beta.2", "1.2.0-alpha.1", "1.2.0-alpha.2", "1.2.0-alpha.3", "1.2.0-beta.1", "1.2.0-beta.2", "1.2.0-beta.3", "1.2.0-beta.4", "1.2.0-beta.5", "1.2.0-beta.5+arm64.1", "1.2.0-beta.5+arm64.2", "1.3.0-alpha.1", "1.1a", "1.0h"] {
             let key = identity_for(&b, v);
             assert!(same_session(&b, &key));
             assert_ne!(key, identity(&b));
@@ -1338,7 +1376,7 @@ mod screen_checks {
                 let rows = (0..h).map(|i| s.row_text(i)).collect::<Vec<_>>().join("\n");
                 let large = w >= 67 && h >= 24;
                 assert_eq!(rows.contains("██████████"), large, "{w}x{h}");
-                assert_eq!(rows.contains("Epoxite  1.1c"), !large, "{w}x{h}");
+                assert_eq!(rows.contains("Epoxite  1.3a"), !large, "{w}x{h}");
                 for item in HOME.lines() {
                     let action = item.split("   ").next().unwrap();
                     assert!(rows.contains(action), "{w}x{h} missing {action}");
@@ -1365,9 +1403,9 @@ mod screen_checks {
                     let s = app.canvas(w, h);
                     let rows = (0..h).map(|row| s.row_text(row)).collect::<Vec<_>>().join("\n");
                     let label = if title == "Welcome" && w >= chrome::LOGO_WIDTH && h >= 21 {
-                        "Binary to Rust   /   v1.1c"
+                        "Binary to Rust   /   v1.3a"
                     } else if title == "Welcome" {
-                        "Epoxite  1.1c"
+                        "Epoxite  1.3a"
                     } else {
                         title
                     };

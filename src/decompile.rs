@@ -17,12 +17,19 @@ impl Expr {
     fn new(text: impl Into<String>, args: usize) -> Self { Self { text: text.into(), args } }
     fn num(n: i32) -> Self { Self::new(n.to_string(), 0) }
     fn unary(&self, method: &str) -> Option<Self> {
-        let text = format!("({}).{}()", self.text, method);
+        let text = format!("({}).{}()", self.receiver(), method);
         if text.len() > MAX_EXPRESSION { None } else { Some(Self::new(text, self.args)) }
+    }
+    fn receiver(&self) -> String {
+        if self.text.parse::<i64>().is_ok() {
+            format!("{}i{}", self.text, 32)
+        } else {
+            self.text.clone()
+        }
     }
     fn binary(&self, rhs: &Self, operator: &str) -> Option<Self> {
         let text = match operator {
-            "add" | "sub" | "mul" => format!("({}).wrapping_{}({})", self.text, operator, rhs.text),
+            "add" | "sub" | "mul" => format!("({}).wrapping_{}({})", self.receiver(), operator, rhs.text),
             "&" | "|" | "^" => format!("(({}) {} ({}))", self.text, operator, rhs.text),
             _ => return None,
         };

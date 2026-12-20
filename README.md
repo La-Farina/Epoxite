@@ -2,19 +2,31 @@
 
 **Inspect a binary and edit the Rust recovered from it, side by side in your terminal.**
 
-[Install](#install) · [First session](#first-session) · [Keys](#terminal-controls) · [CLI reference](#command-reference) · [What’s new in v1.1c](docs/releases/v1.1c.md) · [Update log](CHANGELOG.md)
+[Install](#install) · [First session](#first-session) · [Keys](#terminal-controls) · [CLI reference](#command-reference) · [What’s new in v1.3a](docs/releases/v1.3a.md) · [Update log](CHANGELOG.md)
 
 ![Epoxite shows the bytes of a Fibonacci executable on the left, its editable Rust in the center, and the function list and files on the right](docs/screenshots/workspace.png)
 
 Epoxite is an experimental decompiler and editor for Linux ELF files, raw machine code, hex and binary digits. Its Rust recovery supports subsets of AArch64, x86_64 and 32-bit x86. Recovery depends on the instructions and metadata in each input. Epoxite has no third-party Rust crate dependencies.
 
-**New in v1.1c** · Follow the gold selection from the [start screen](#first-session) to the [function browser](#finding-a-function). Orange headings separate sections and a coral marker picks out the current row. The terminal background and thin white pane dividers stay visible.
+**[v1.3a](docs/releases/v1.3a.md)** recovers more AArch64 vector loops as Rust `fold` expressions. It also follows direct tail calls, reconstructs nested records and recognizes argument checks and single-byte file reads in selected Linux programs.
+
+Press **Ctrl+P** and choose **Call links** to follow a call, **Explain function** to see a recovery decision or **Label function** to name a stripped function. The screenshots show the v1.1c palette retained in this release.
 
 [Recovery limits](#understand-coverage) · [Benchmarks](#benchmarks) · [Releases](https://github.com/La-Farina/Epoxite/releases)
 
 ## Install
 
-Use a recent stable Rust toolchain, Cargo, a system linker and a Unix terminal with `stty`. These commands build the current source and try a bundled example.
+Use a recent stable Rust toolchain, Cargo, a system linker and a Unix terminal with `stty`.
+
+**Offline installer** · Download [install-epoxite-v1.3a.sh](https://github.com/La-Farina/Epoxite/releases/download/v1.3a/install-epoxite-v1.3a.sh) and [SHA256SUMS](https://github.com/La-Farina/Epoxite/releases/download/v1.3a/SHA256SUMS) to the same folder. Run these commands there to verify the file, build from the bundled source and install it for your user.
+
+```bash
+sha256sum -c SHA256SUMS
+bash install-epoxite-v1.3a.sh
+"$HOME/.local/bin/epoxite" doctor
+```
+
+**Build from Git** · To try a bundled example with the current source, use these commands.
 
 ```sh
 git clone https://github.com/La-Farina/Epoxite.git
@@ -67,6 +79,8 @@ Back in the editor, `,` and `.` move between readable functions in address order
 | Command | Use it to |
 | --- | --- |
 | `epoxite clean FILE` | Read concise functions with inferred names. Recognized runtime helpers are hidden. |
+| `epoxite clean --all FILE` | Include unreferenced runtime and trivial functions. |
+| `epoxite clean --no-format FILE` | Skip rustfmt. Also works with `readable`. |
 | `epoxite readable FILE` | Trace functions back to addresses, see which names came from symbols and inspect possible switch tags. |
 | `epoxite faithful FILE` | Examine supported machine operations using registers and bounded memory. Partial paths can return an error. |
 
@@ -81,6 +95,8 @@ epoxite verify recovered-project
 ```
 
 Use a new output path for each export. A path ending in `.rs` creates a single file. A directory export includes `src/lib.rs`, `analysis/names.tsv` and `analysis/coverage.tsv`. Epoxite groups related functions in separate source files when possible. A recognized printing loop can also produce a runnable entry point. Many exports are libraries.
+
+The export includes `analysis/fields.tsv` for field offsets, `analysis/tags.tsv` for possible switch values in readable mode and `analysis/omitted.tsv` for hidden helpers. A stripped constant or identity function can be genuine application code. Use `--all` or select an address to inspect it. Inferred names describe behavior and can differ from the original source.
 
 ### Understand coverage
 
@@ -168,6 +184,11 @@ For rows beginning with `FILE`, put `epoxite` before your input path. Function a
 | `FILE --base ADDRESS` | Raw binary load address (hex 0x... or decimal). |
 | `FILE --inspect` | Print detected format, architecture and function count. |
 | `FILE --dump-rust` | Print type-checked Rust including partial functions. |
+| `epoxite stats FILE` | Count high-level, register, partial and skipped functions by role. |
+| `epoxite explain FILE [--function NAME]` | Inspect recovery decisions, reasons and call edges. |
+| `epoxite graph FILE [--function NAME]` | List decoded calls and tail transfers. |
+| `epoxite compare FILE OTHER` | Compare two coverage summaries, or compare the clean export with a saved .rs file. |
+| `epoxite label FILE ADDRESS NAME` | Save a local label. Use a dash to clear it. |
 | `epoxite coverage FILE` | Show readable, register, partial and skipped ranges with diagnostics and roles. |
 | `epoxite clean FILE` | Print concise Rust with inferred names and types. Hide recognized runtime helpers. |
 | `epoxite readable FILE` | Add addresses, name provenance and possible switch tags. |
@@ -276,6 +297,24 @@ Get addresses from `epoxite functions FILE`. On supported instructions, `--path-
 
 ## Benchmarks
 
+On an Apple M2 running Gentoo Linux, v1.3a passed 355 unit tests and all three stripped application tests. For seed `254372535100671`, it passed 1,000 of 1,000 Frontier targets at Rust optimization levels `1` and `s` and 999 at levels `2` and `3`. Both optimized builds lost the same slice parameter. No compared function returned a wrong result. The workload covers selected patterns and does not predict recovery rates for other programs.
+
+The [Frontier benchmark](benchmarks/frontier/README.md) creates 1,000 functions from a recorded seed, strips the executable and checks the recovered Rust. The application suite compares the output and exit status of three complete command-line fixtures against standalone Rust and Cargo exports. See the [1.3a notes](docs/releases/v1.3a.md) for test conditions and limits.
+
+```sh
+bash examples/check-apps.sh
+for level in 1 2 3 s; do
+    EPOXITE_SEED=254372535100671 bash examples/check-frontier.sh "$level"
+done
+```
+
+The [500-function survey](benchmarks/survey/README.md) tests 13 families of generated Rust functions. In Linux host-side comparisons with Rust 1.98.1, v1.2f passed 499/500 targets for cross-compiled AArch64 inputs at optimization levels 1, 2, 3 and s, and 405/500 for x86_64 at level 2. The report separates absent translations, signature mismatches and behavioral errors.
+
+The [121-function challenge](benchmarks/field/README.md) measures selected targets in a stripped executable. On AArch64 Linux inputs cross-compiled with Rust 1.98.1, 1.2d matched all 121 targets at each of four optimization levels in host-side comparisons. Compiler settings matter. Forcing frame pointers gave 36–45 matches, and the x86_64 Rust 1.98.1 input at opt-level 2 gave 95. See the [results and limitations](docs/releases/v1.2d.md#reference-runs).
+
+The [v1.2a checks](docs/releases/v1.2a.md#testing) include raw AArch64, x86 and x86-64 examples and a 21-function native benchmark across Rust optimization levels. They report missing translations separately from behavioral comparisons.
+
+
 The stripped application benchmark builds a Rust CLI, removes its symbols and recovers Rust. Only then does the test consult the unstripped executable to match addresses to the reference functions.
 
 | Build | Selected functions recovered | Comparisons passed | All detected ranges |
@@ -294,6 +333,13 @@ export EPOXITE_BIN="$PWD/target/release/epoxite"
 bash examples/check-fibonacci.sh
 bash examples/check-stripped.sh
 bash examples/check-optimized.sh
+bash examples/check-cross-recovery.sh
+bash examples/check-v12c.sh
+bash examples/check-v12d.sh
+bash examples/recheck-challenge.sh
+bash examples/check-console.sh
+bash examples/check-v12.sh
+bash examples/check-challenge.sh
 EPOXITE_REQUIRE_ALL=1 bash examples/check-application.sh
 ```
 

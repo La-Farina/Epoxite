@@ -15,6 +15,8 @@ pub(crate) fn filter_runtime(b: &mut BinaryInfo) {
     b.funcs
         .retain(|f| !matches!(roles.get(&f.address), Some(&"runtime" | &"rust-library")));
 }
+#[path = "lift_insight.rs"]
+pub(crate) mod insight;
 #[path = "lift_imports.rs"]
 mod imports;
 #[path = "lift_launcher.rs"]
@@ -74,7 +76,12 @@ enum LaneOp {
     Shuffle(u8, u8, u8),
     Low(u8, u8),
     Zero(u8),
+    Ones(u8),
+    Subtract(u8,u8,u8),
+    Logic(u8, u8, u8, Math),
+    LogicPair(u8, u8, u8, Math),
     XorLanes(u8, u8, u8, bool),
+    Invert(u8, u8),
     HighPair(u8, u8),
     ToPair(u8, u8),
     Indexed(u8, u8, u8, u64, i64),
@@ -89,12 +96,16 @@ enum LaneOp {
 #[derive(Default, Debug)]
 struct Inst {
     // Additional operands for bounded high-level recovery. Keep machine emission independent.
+    byte_copy: Option<(u8, u8)>,
     byte_constant: Option<(u8, u8)>,
     or16: Option<(u8, u8)>,
     stack_read: Option<Load>,
     stack_push: Option<i64>,
     pair_write: Option<(u8, i64, u8, u8)>,
     store: Option<(u8, i64, u8, plain::E)>,
+    tested_bits: Option<(u8,u64)>,
+    indexed_cmp: Option<(u8,u8,u64,i64,u8,u64)>,
+    lea_step: Option<(u8,u8,i64,u8)>,
     cmp_mem: Option<(u8, i64, u8, u64)>,
     compare_if_equal: Option<(u8, u8, u8)>,
     const_vector: Option<(u8, u64)>,
@@ -229,6 +240,7 @@ struct Image<'a> {
     b: &'a BinaryInfo,
     abi: u8,
     ranges: Vec<(u64, &'a [u8], u32)>,
+    writable: Vec<std::ops::Range<u64>>,
     slots: BTreeMap<u64, String>,
     relocations: BTreeMap<u64, u64>,
     unlinked: BTreeSet<usize>,
@@ -239,6 +251,7 @@ impl<'a> Image<'a> {
             b,
             abi,
             ranges: vec![],
+            writable: vec![],
             slots: BTreeMap::new(),
             relocations: BTreeMap::new(),
             unlinked: BTreeSet::new(),
@@ -275,6 +288,11 @@ impl<'a> Image<'a> {
                 if kind == Some(2) {
                     dynamic = Some(slice);
                 } else {
+                    if read(d, a + if abi == 2 {24} else {4}, 4).unwrap_or(0) & 7 == 6 {
+                        if let Some(end) = read(d, a + size + w, w).and_then(|n| va.checked_add(n)) {
+                            im.writable.push(va..end);
+                        }
+                    }
                     im.ranges.push((
                         va,
                         slice,
@@ -436,6 +454,20 @@ impl Graph {
     }
 }
 type Facts = [Option<u64>; 32];
+fn copied_pointer(action: &Action, abi: u8, known: &Facts) -> Option<(u8, u64)> {
+    use plain::E::{Bin, K, RegIn};
+    let Action::Assign(Some(dst), width, expr, false) = action else {return None};
+    if *width != if abi == 2 { 32 } else { 64 } { return None; }
+    let reg = match expr {
+        RegIn(r) => r,
+        Bin(Math::Or, x, y) if abi == 0 && **x == K(0) => {
+            let RegIn(r) = &**y else {return None};
+            r
+        }
+        _ => return None,
+    };
+    Some((*dst, (*known.get(*reg as usize)?)?))
+}
 fn decode(im: &Image, f: &Function) -> Result<Graph, String> {
     let start = f.address;
     if f.size == 0 || f.size > 65536 {
@@ -489,6 +521,11 @@ fn decode(im: &Image, f: &Function) -> Result<Graph, String> {
             if ins.next == end && matches!(ins.flow, Flow::Call(_) | Flow::Next) {
                 ins.flow = Flow::Stop(format!("no return at {pc:#x}"));
                 ins.text.clear();
+            }
+            // Preserve a full pointer through register moves, never through
+            // truncation or arithmetic. Indirect transfers retain their guard.
+            if ins.known.is_none() {
+                ins.known = copied_pointer(&ins.action, im.abi, &known);
             }
             for r in &ins.written {
                 known[*r as usize] = None
@@ -1389,6 +1426,237 @@ mod tests {
         clean(&plan, &b.funcs[0])
     }
     #[test]
+    fn slice_query_rejects_mismatched_guards_and_steps() {
+        for (arch, name, from, to, marker) in [
+            ("x86_64", "any", "488d4801", "488d4802", "contains("),
+            ("aarch64", "over", "091100d1", "090500d1", ".any("),
+            ("x86_64", "suffix", "fe02", "fe01", "ends_with("),
+            ("aarch64", "suffix", "3f0800f1", "3f0400f1", "ends_with("),
+            ("aarch64", "found", "21040091", "21080091", ".position("),
+            ("x86_64", "found", "48ffc2", "48ffca", ".position("),
+            ("x86_64", "fourth", "0fb65703", "0fb65704", ".get(3)"),
+            ("x86", "at_end", "5410ff", "5410fe", ".last()"),
+            ("aarch64", "at_end", "08f15f38", "08e15f38", ".last()"),
+            ("x86_64", "bits", "f6c7", "f6c6", "x & 0x1f"),
+        ] {
+            let code = include_str!("../examples/query.tsv").lines()
+                .find_map(|s|s.strip_prefix(&format!("{arch}\t{name}\t"))).unwrap();
+            let changed=code.replacen(from,to,1);
+            assert_ne!(changed,code);
+            assert!(typed_hex(arch,code).unwrap().contains(marker),"{arch} {name}");
+            assert!(!typed_hex(arch,&changed).is_some_and(|s|s.contains(marker)),"{arch} {name}");
+        }
+    }
+
+    #[test]
+    fn clean_keeps_calls_and_all_restores_independent_helpers() {
+        let mut b=raw("x86_64",&[0xc3;6]);
+        b.raw=false;
+        b.funcs=(0..6).map(|i|Function{
+            name:if i==5{"user_value".into()}else{format!("sub_{i}_frame")},
+            address:i,offset:i as usize,size:1,
+        }).collect();
+        let code="pub fn recovered_0(x: u32) -> u32 {\n    x.wrapping_add(recovered_1())\n}\n\n\
+                  pub fn recovered_1() -> u32 {\n    7u32\n}\n\n\
+                  pub fn recovered_2() -> u32 {\n    1u32\n}\n\n\
+                  pub fn recovered_3(x: u64) -> u64 {\n    x\n}\n\n\
+                  pub fn recovered_4() -> &'static str {\n    \"description() is deprecated; use Display\"\n}\n\n\
+                  pub fn user_value() -> u32 {\n    42u32\n}\n";
+        let report="0x1\tname\treadable\t\truntime\n0x2\tname\treadable\t\trust-library\n";
+        let clean=style::render(&b,code.into(),style::View::Clean,report,false,false).unwrap();
+        assert_eq!(clean.omitted.lines().count(),4,"{}",clean.omitted);
+        assert!(clean.code.contains("user_value()")&&clean.code.contains("7u32"));
+        assert!(!clean.code.contains("deprecated"));
+        let all=style::render(&b,code.into(),style::View::Clean,report,true,false).unwrap();
+        assert_eq!(all.omitted.lines().count(),1);
+        assert_eq!(all.names.lines().count(),7);
+        assert!(all.code.contains("deprecated"));
+    }
+
+    #[test]
+    fn option_tag_and_payload_on_three_architectures() {
+        for (arch,hex) in [
+            ("aarch64","1fc80071e103002ae0279f1ac0035fd6"),
+            ("x86","8b4c240431c083f9320f92c089cac3"),
+            ("x86_64","31c083ff320f92c089fac3"),
+        ] {
+            let code = typed_hex(arch,hex).unwrap();
+            assert!(code.contains("Option<u32>") && code.contains("then_some(x)"), "{code}");
+        }
+    }
+
+    #[test]
+    fn direct_byte_payload_survives_partial_register_writes() {
+        for (arch,hex) in [
+            ("aarch64","5f0001eb820000540168623820008052c0035fd6e0031f2ac0035fd6"),
+            ("x86","8b44240c3b442408730e8b4c24040fb61401b801000000c331c0c3"),
+            ("x86_64","4839f273038a0c174839f20f92c089cac3"),
+        ] {
+            let code = typed_hex(arch,hex).unwrap();
+            assert!(code.contains("Option<u8>") && code.contains("data.get(index)"),"{code}");
+        }
+        let first = typed_hex("x86_64","4885f674048a17eb004885f60f95c0c3").unwrap();
+        assert!(first.contains("data.first().copied()"),"{first}");
+    }
+
+    #[test]
+    fn option_checked_overflow_requires_the_correct_flag() {
+        let good = typed_hex("x86_64","31c083eff70f92c188c889fac3").unwrap();
+        assert!(good.contains("x.checked_add(9)"),"{good}");
+        let changed = "31c083eff70f92c188c889fac3".replace("92c1","93c1");
+        assert_ne!(typed_hex("x86_64",&changed),Some(good));
+    }
+
+    #[test]
+    fn llvm_shared_remainder() {
+        let hex="85ff741389f983e10783ff08730cba0100000031f6eb2e31c0c383e7f8ba0100000031f66666662e0f1f84000000000001d601f201d601f201d601f201d601f283c7f875eb89f085c974110f1f44000089d089f201c289c6ffc975f4c3";
+        let code=typed_hex("x86_64",hex).unwrap();
+        assert!(code.contains("for _ in 0..n") && code.contains("wrapping_add(b)"),"{code}");
+        assert_ne!(typed_hex("x86_64",&hex.replacen("83e107","83e103",1)),Some(code));
+    }
+
+    #[test]
+    fn alternate_accumulator_needs_equal_tail() {
+        let hex="4885f6741589f183e1034883fe047310ba090000004531c0eb66b809000000c34883e6fcba090000004531c00f1f4000420fb604074189d141c1e1044101d14131c1420fb64407014489cac1e2044401ca31c2420fb64407024189d141c1e1044101d14131c1420fb64407034489cac1e2044401ca31c24983c0044c39c675b089d04885c974204c01c731f689d06690440fb60437c1e00401d04431c048ffc689c24839f175e9c3";
+        let code=typed_hex("x86_64",hex).unwrap();
+        assert!(code.contains("wrapping_mul(17)") && code.contains("9u32"),"{code}");
+        assert_ne!(typed_hex("x86_64",&hex.replace("c1e004","c1e003")),Some(code));
+    }
+
+    #[test]
+    fn every_vector_lane_and_the_tail_use_the_same_operation() {
+        for (hex,op) in [("4885f6740c4883fe08730931c031c9eb5f31c0c34889f14883e1f8660fefc031c0660fefc966662e0f1f840000000000f30f6f1487660fefc2f30f6f548710660fefca4883c0084839c175e4660fefc8660f70c1ee660fefc1660f70c855660fefc8660f7ec84839f174100f1f44000033048f48ffc14839ce75f5c3","^"),("4885f6740f4883fe08730fb8ffffffff31c9eb5cb8ffffffffc34889f14883e1f8660f76c031c0660f76c90f1f440000f30f6f1487660fdbc2f30f6f548710660fdbca4883c0084839c175e4660fdbc8660f70c1ee660fdbc1660f70c855660fdbc8660f7ec84839f174100f1f44000023048f48ffc14839ce75f5c3","&"),("4885f6740c4883fe08730931c031c9eb5f31c0c34889f14883e1f8660fefc031c0660fefc966662e0f1f840000000000f30f6f1487660febc2f30f6f548710660febca4883c0084839c175e4660febc8660f70c1ee660febc1660f70c855660febc8660f7ec84839f174100f1f4400000b048f48ffc14839ce75f5c3","|")] {
+            let code=typed_hex("x86_64",hex).unwrap();
+            assert!(code.contains(&format!("acc {op} item")),"{code}");
+            assert_ne!(typed_hex("x86_64",&hex.replace("4883c008","4883c004")),Some(code));
+        }
+        assert!(typed_hex("x86_64",&"4885f6740c4883fe08730931c031c9eb5f31c0c34889f14883e1f8660fefc031c0660fefc966662e0f1f840000000000f30f6f1487660fefc2f30f6f548710660fefca4883c0084839c175e4660fefc8660f70c1ee660fefc1660f70c855660fefc8660f7ec84839f174100f1f44000033048f48ffc14839ce75f5c3".replace("33048f","03048f"))
+            .is_none_or(|s|!s.contains("acc ^ item")));
+    }
+
+    #[test]
+    fn mapped_sse_reduction_checks_scalar_tail() {
+        let hex="4885f6740c4883fe08730931c031c9eb6f31c0c34889f14883e1f8660fefc031c0660f76d2660fefc90f1f8000000000f30f6f1c87660ffec3f30f6f5c8710660ffecb660ffac2660ffaca4883c0084839c175dc660ffec8660f70c1ee660ffec1660f70c855660ffec8660f7ec84839f1741c666666662e0f1f8400000000008b148f01d0ffc048ffc14839ce75f1c3";
+        let code=typed_hex("x86_64",hex).unwrap();
+        assert!(code.contains("item.wrapping_add(1)"),"{code}");
+        assert_ne!(typed_hex("x86_64",&hex.replace("ffc048ff","909048ff")),Some(code));
+    }
+
+    #[test]
+    fn recursion_must_decrease_without_underflow() {
+        let hex="b80100000083ff0176115389fb8d7bffe8ebffffffc1c00531d85bc3";
+        let code=typed_hex("x86_64",hex).unwrap();
+        assert!(code.contains("n < 2") && code.contains("rotate_left(5)"),"{code}");
+        assert!(typed_hex("x86_64",&hex.replace("8d7bff","8d7bfd"))
+            .is_none_or(|s|!s.contains("n - 3")));
+    }
+
+    #[test]
+    fn folded_recursion_preserves_both_steps() {
+        let hex="55535089fb31ed83ff02721631ed66908d7bffe8e8ffffff83c3fe01c583fb0177ee01dd89e84883c4085b5dc3";
+        let code=typed_hex("x86_64",hex).unwrap();
+        assert!(code.contains("while n >= 2") && code.contains("n -= 2"),"{code}");
+        assert!(typed_hex("x86_64",&hex.replace("83c3fe","83c3fd"))
+            .is_none_or(|s|!s.contains("while n")));
+    }
+
+    #[test]
+    fn indirect_jump_retains_a_guard_after_full_pointer_copy() {
+        let hex="48b800100000000000004989c341ffe3";
+        let b=raw("x86_64",&crate::machine::parse(hex,false).unwrap());
+        let g=decode(&Image::new(&b,1),&b.funcs[0]).unwrap();
+        let last=g.map.values().last().unwrap();
+        assert!(matches!(last.flow,Flow::Jump(0x1000)) && last.indirect==Some(11));
+        assert!(!last.text.is_empty());
+        let mut known=[None;32];
+        known[0]=Some(0x1_0000_1000);
+        let short=Action::Assign(Some(11),32,plain::E::RegIn(0),false);
+        assert!(copied_pointer(&short,1,&known).is_none());
+    }
+    #[test]
+    fn neon_pair_logic_requires_the_same_scalar_operation() {
+        for (vector,scalar,op) in [(0x4ea11c00,0x2a090100,"|"),(0x4e211c00,0x0a090100,"&")] {
+            // LDP two vectors, combine, fold their high/low pairs, then two words.
+            let mut words:[u32;8]=[0xad400400,vector,0x5e180401,vector & !0x40000000,
+                                    0x9e660008,0xd360fd09,scalar,0xd65f03c0];
+            let fold=|words:&[u32]| {
+                let bytes=words.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
+                let b=raw("aarch64",&bytes);
+                clean(&Plan::build(&b,None),&b.funcs[0])
+            };
+            let code=fold(&words).expect("NEON word fold");
+            assert!(code.contains("[u32; 8]") && code.contains(&format!("acc {op} item")),"{code}");
+            words[6]=0x4a090100;
+            assert!(fold(&words).is_none());
+        }
+    }
+
+    #[test]
+    fn arm64_deferred_result_tag() {
+        // cmp w0,#25; mov w9,#500; cset w8,hi; csel w1,w9,w0,hi;
+        // mov w0,w8; ret. The conditional select still reads the original w0.
+        let hex = "1f640071893e8052e8979f1a2181801ae003082ac0035fd6";
+        let code = typed_hex("aarch64", hex).unwrap();
+        assert!(code.contains("-> Result<u32, u32>"), "{code}");
+        assert!(code.contains("if x <= 25 { Ok(x) } else { Err(500u32) }"), "{code}");
+        // Use different constants and different scratch registers.
+        let other = "1f1c0071aa0f8052eb979f1a4181801ae0030b2ac0035fd6";
+        let code = typed_hex("aarch64", other).unwrap();
+        assert!(code.contains("if x <= 7 { Ok(x) } else { Err(125u32) }"), "{code}");
+    }
+
+    #[test]
+    fn arm64_deferred_tag_has_to_reach_the_return() {
+        let hex = "1f640071893e8052e8979f1a2181801ae003082ac0035fd6";
+        for changed in [
+            hex.replace("e003082a", "e003092a"), // different source register
+            hex.replace("2181801a", "2101801a"), // unrelated selector
+            hex.replace("e003082a", "08008052e003082a"), // overwrite the saved tag
+        ] {
+            assert!(typed_hex("aarch64", &changed).is_none_or(|s| !s.contains("Result<")));
+        }
+    }
+
+    #[test]
+    fn arm64_saved_condition_survives_another_compare() {
+        let hex = "1f640071893e8052e8979f1a2181801a1f100071e003082ac0035fd6";
+        let code = typed_hex("aarch64", hex).unwrap();
+        assert!(code.contains("if x <= 25 { Ok(x) } else { Err(500u32) }"), "{code}");
+    }
+
+    #[test]
+    fn arm64_carry_guard_controls_checked_add() {
+        for hex in [
+            "1f24003101240011e8279f1ae003082ac0035fd6",
+            "1f240031e8279f1a01240011e00308aac0035fd6",
+            "01240031e0279f1ac0035fd6",
+        ] {
+            let code = typed_hex("aarch64",hex).unwrap();
+            assert!(code.contains("checked_add(9"), "{code}");
+            assert!(typed_hex("aarch64", &hex.replace("279f1a","379f1a"))
+                .is_none_or(|s| !s.contains("checked_add(")));
+        }
+        let different = "1f240031011c0011e8279f1ae003082ac0035fd6";
+        assert!(typed_hex("aarch64",different).is_none_or(|s| !s.contains("checked_add(")));
+    }
+
+    #[test]
+    fn arm64_shared_return_with_uninitialized_none_payload() {
+        for (hex,expr) in [
+            ("610000b408004039010000143f0000f1e103082ae0079f1ac0035fd6", "data.first()"),
+            ("5f0001eb42000054086862385f0001ebe103082ae0279f1ac0035fd6", "data.get(index)"),
+            ("610000b408004039010000143f0000f1e0079f1ae10308aac0035fd6", "data.first()"),
+            ("5f0001eb42000054086862385f0001ebe0279f1ae10308aac0035fd6", "data.get(index)"),
+        ] {
+            let code = typed_hex("aarch64",hex).unwrap();
+            assert!(code.contains("Option<u8>") && code.contains(expr), "{code}");
+        }
+        // Never allow an undefined scratch value on the Some path.
+        let invalid = "5f0001eb42000054086862385f0001ebe103092ae0279f1ac0035fd6";
+        assert!(typed_hex("aarch64",invalid).is_none_or(|s| !s.contains("data.get(index)")));
+    }
+
+    #[test]
     fn aarch64_lookup_model() {
         let code = typed_hex(
             "aarch64",
@@ -1713,3 +1981,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "lift_frontier_tests.rs"]
+mod frontier_tests;

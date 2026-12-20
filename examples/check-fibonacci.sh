@@ -8,12 +8,12 @@ for tool in cargo rustc cc mktemp awk diff; do
 done
 epx=${EPOXITE_BIN:-$(command -v epoxite || true)}
 if [[ -x "$HOME/.local/bin/epoxite" && -z $epx ]]; then epx="$HOME/.local/bin/epoxite"; fi
-[[ -n "$epx" ]] || die 'Install Epoxite 1.1c first.'
-if [[ $("$epx" --version) != 'Epoxite 1.1c' && -x "$HOME/.local/bin/epoxite" ]]; then
+[[ -n "$epx" ]] || die 'Install Epoxite 1.3a first.'
+if [[ $("$epx" --version) != 'Epoxite 1.3a' && -x "$HOME/.local/bin/epoxite" ]]; then
     epx="$HOME/.local/bin/epoxite"
 fi
 "$epx" --version
-[[ $("$epx" --version) == 'Epoxite 1.1c' ]] || die 'Set EPOXITE_BIN to your Epoxite 1.1c executable.'
+[[ $("$epx" --version) == 'Epoxite 1.3a' ]] || die 'Set EPOXITE_BIN to your Epoxite 1.3a executable.'
 "$epx" --help | grep -F -- '--readable-only' >/dev/null || die 'This build lacks --readable-only.'
 case "$epx" in /*) ;; *) epx="$PWD/$epx" ;; esac
 mkdir -p "$HOME/Downloads"

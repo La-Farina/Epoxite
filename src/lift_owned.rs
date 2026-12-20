@@ -1,7 +1,12 @@
 //! Views of immutable values, pairs and owned buffers. Image addresses are
 //! read only from bounded file mappings. No input pointer becomes a host pointer.
 use super::*;
-fn read_only(im: &Image, addr: u64, size: u64) -> Option<Vec<u8>> {
+#[path = "lift_arm_owned.rs"]
+mod arm_owned;
+#[path="lift_arm_buffer.rs"]
+mod buffer;
+pub(super) fn arm_constants(im:&Image,pc:u64,a:&[u32])->Option<Model>{buffer::fixed(im,pc,a)}
+pub(super) fn read_only(im: &Image, addr: u64, size: u64) -> Option<Vec<u8>> {
     if !(1..=1024).contains(&size) || im.b.raw || im.b.truncated {
         return None;
     }
@@ -319,17 +324,21 @@ fn allocator(im: &Image, graphs: &BTreeMap<u64, Graph>, mut start: u64) -> Optio
             continue;
         }
         // Rust's small-alignment branch passes the byte count directly to malloc.
-        // Prove the fast path for size >= 1, align = 1. The other path is irrelevant.
+        // Prove the fast path for size >= align, align <= 8. The other path is irrelevant.
         let f = im.b.funcs.iter().find(|f| f.address == start)?;
         let data = im.b.data.get(f.offset..f.offset.checked_add(f.size)?)?;
         let head: &[u8] = &[
             0x48, 0x89, 0xfa, 0x48, 0x83, 0xfe, 0x11, 0x0f, 0x92, 0xc0, 0x48, 0x39, 0xfe, 0x0f,
-            0x96, 0xc1, 0x84, 0xc8, 0x74,
+            0x96, 0xc1, 0x84, 0xc8,
         ];
-        if !data.starts_with(head) || data.get(20..23) != Some(&[0x48, 0x89, 0xd7]) {
-            return None;
-        }
-        let i = g.map.get(&start.checked_add(23)?)?;
+        if !data.starts_with(head) { return None; }
+        let offset = match *data.get(18)? {
+            0x74 => 20usize,
+            0x75 => 20usize.checked_add_signed(*data.get(19)? as i8 as isize)?,
+            _ => return None,
+        };
+        if data.get(offset..offset + 3) != Some(&[0x48, 0x89, 0xd7]) { return None; }
+        let i = g.map.get(&start.checked_add(offset as u64 + 3)?)?;
         if matches!(i.flow, Flow::Jump(_)) && external(im, graphs, i, "malloc") {
             return Some(());
         }
@@ -349,32 +358,35 @@ fn construct(im: &Image, g: &Graph, graphs: &BTreeMap<u64, Graph>) -> Option<Mod
         return None;
     }
     let v = g.map.values().collect::<Vec<_>>();
-    let [push, save, shim, size, align, alloc, test, guard, rest @ ..] = &v[..] else {
-        return None;
-    };
+    let [push, save, tail @ ..] = &v[..] else { return None };
     if !matches!(push.action, Action::Push(3))
         || !matches!(save.action, Action::Assign(Some(3), 64, RegIn(7), false))
-        || ![push, save, size, align, test].iter().all(|i| normal(i))
-        || imm32(align, 6) != Some(1)
-    {
-        return None;
-    }
-    let n = imm32(size, 7)?;
-    if !(1..=128).contains(&n) {
-        return None;
-    }
-    let Flow::Call(noop) = shim.flow else {
-        return None;
+        || !normal(push) || !normal(save) { return None; }
+    // Rust versions use either a shim call or a volatile byte read from
+    // the allocation marker. Never ignore an arbitrary call or load.
+    let tail = match tail {
+        [shim, tail @ ..] if matches!(shim.flow, Flow::Call(_)) => {
+            let Flow::Call(noop) = shim.flow else { return None };
+            if !im.import_target(noop, shim).is_some_and(|(s, _)| rust_shim(s))
+                && !graphs.get(&noop).is_some_and(|q| q.map.len() == 1
+                    && matches!(q.map[&noop].flow, Flow::Return)) { return None; }
+            tail
+        }
+        [addr, read, tail @ ..] if normal(addr) && normal(read) => {
+            let (0, va) = addr.pc_address? else { return None };
+            if !matches!(read.load, Some(Load { base: 0, index: None, offset: 0,
+                post: 0, bits: 8, dst: 0, pair: None, op: None })) { return None; }
+            if !im.writable.iter().any(|range| range.contains(&va)) { return None; }
+            tail
+        }
+        _ => return None,
     };
-    if !im
-        .import_target(noop, shim)
-        .is_some_and(|(s, _)| rust_shim(s))
-        && !graphs
-            .get(&noop)
-            .is_some_and(|q| q.map.len() == 1 && matches!(q.map[&noop].flow, Flow::Return))
-    {
-        return None;
-    }
+    let [size, align, alloc, test, guard, rest @ ..] = tail else { return None };
+    let n = imm32(size, 7)?;
+    let stride = imm32(align, 6)?;
+    if ![size, align, test].iter().all(|i| normal(i))
+        || !(1..=128).contains(&n) || !matches!(stride, 1 | 2 | 4 | 8)
+        || n % stride != 0 { return None; }
     let Flow::Call(t) = alloc.flow else {
         return None;
     };
@@ -394,15 +406,18 @@ fn construct(im: &Image, g: &Graph, graphs: &BTreeMap<u64, Graph>) -> Option<Mod
     if condition(k) != Some(4) {
         return None;
     }
-    let [writes @ .., result, pop, ret, erralign, errsize, error] = rest else {
-        return None;
+    let (writes, result, pop, ret, erralign, errsize, error) = match rest {
+        [w @ .., r, p, ret, loc, a, n, e] if normal(loc) && matches!(loc.pc_address, Some((2, _))) =>
+            (w, r, p, ret, a, n, e),
+        [w @ .., r, p, ret, a, n, e] => (w, r, p, ret, a, n, e),
+        _ => return None,
     };
     if ![result, pop, erralign, errsize].iter().all(|i| normal(i))
         || !matches!(result.action, Action::Assign(Some(0), 64, RegIn(3), false))
         || !matches!(pop.action, Action::Pop(3))
         || !matches!(ret.flow, Flow::Return)
         || ret.next != fail
-        || imm32(erralign, 7) != Some(1)
+        || imm32(erralign, 7) != Some(stride)
         || imm32(errsize, 6) != Some(n)
         || !matches!(&error.flow,Flow::Stop(s) if s.starts_with("no return at"))
     {
@@ -411,9 +426,20 @@ fn construct(im: &Image, g: &Graph, graphs: &BTreeMap<u64, Graph>) -> Option<Mod
     let mut bytes = vec![None; n as usize];
     let mut words = BTreeSet::new();
     let mut regs = BTreeMap::new();
+    let mut vectors = BTreeMap::new();
     for i in writes {
         if !normal(i) {
             return None;
+        }
+        if let Some((r, addr)) = i.const_vector {
+            vectors.insert(r, read_only(im, addr, 16)?);
+            continue;
+        }
+        if let Some((r, 0, off)) = i.save_vector {
+            for j in [0, 8] {
+                put_bytes(&mut bytes, off.checked_add(j as i64)?, 64, read(vectors.get(&r)?, j, 8)?)?;
+            }
+            continue;
         }
         if let Some((r, k)) = i.known {
             if matches!(r, 0 | 3 | 4)
@@ -432,7 +458,7 @@ fn construct(im: &Image, g: &Graph, graphs: &BTreeMap<u64, Graph>) -> Option<Mod
                 return None;
             }
             match (off, e) {
-                (0 | 16, K(x)) if *x == n => (),
+                (0 | 16, K(x)) if *x == n / stride => (),
                 (8, RegIn(0)) => (),
                 _ => return None,
             }
@@ -450,7 +476,18 @@ fn construct(im: &Image, g: &Graph, graphs: &BTreeMap<u64, Graph>) -> Option<Mod
     if words.len() != 3 {
         return None;
     }
-    finish(bytes)
+    finish_typed(bytes, stride)
+}
+fn finish_typed(bytes: Vec<Option<u8>>, stride: u64) -> Option<Model> {
+    if stride == 1 { return finish(bytes); }
+    if !matches!(stride, 2 | 4 | 8) || bytes.len() % stride as usize != 0 {return None;}
+    let bytes = bytes.into_iter().collect::<Option<Vec<_>>>()?;
+    let values = bytes.chunks_exact(stride as usize)
+        .map(|v| read(v, 0, v.len())).collect::<Option<Vec<_>>>()?;
+    Some(Model::new(
+        format!("() -> Vec<u{}> {{\n    vec!{values:?}\n}}\n", stride * 8),
+        "inferred integer vector from size, alignment, capacity and initialized bytes",
+    ))
 }
 fn finish(bytes: Vec<Option<u8>>) -> Option<Model> {
     let data = bytes.into_iter().collect::<Option<Vec<_>>>()?;
@@ -476,6 +513,7 @@ pub(super) fn recognize(im: &Image, g: &Graph, graphs: &BTreeMap<u64, Graph>) ->
         .or_else(|| release(im, g, graphs))
         .or_else(|| construct(im, g, graphs))
         .or_else(|| arm_buffer(im, g, graphs))
+        .or_else(|| arm_owned::recover(im, g))
         .or_else(|| cdecl_buffer(im, g))
 }
 
@@ -490,10 +528,10 @@ fn put_bytes(bytes: &mut [Option<u8>], off: i64, width: u8, value: u64) -> Optio
     }
     Some(())
 }
-// Follow the linked Rust allocator for the concrete (size, align=1) in this
+// Follow the linked Rust allocator for the concrete (size, alignment) in this
 // constructor. A local tail stub may have no symbol or unwind range. Decode
 // only its taken path, from read-only executable bytes, without running it.
-fn arm_alloc(im: &Image, call: &Inst, n: u64) -> Option<()> {
+fn arm_alloc(im: &Image, call: &Inst, n: u64, align: u64) -> Option<()> {
     let Flow::Call(mut pc) = call.flow else {
         return None;
     };
@@ -508,7 +546,7 @@ fn arm_alloc(im: &Image, call: &Inst, n: u64) -> Option<()> {
     }
     let mut regs = [None; 18];
     regs[0] = Some(n);
-    regs[1] = Some(1);
+    regs[1] = Some(align);
     let mut cmp = None;
     let mut seen = BTreeSet::new();
     for _ in 0..24 {
@@ -525,7 +563,7 @@ fn arm_alloc(im: &Image, call: &Inst, n: u64) -> Option<()> {
         // import_target checks the real PLT entry and its ELF relocation.
         if let Some((name, _)) = im.import_target(pc, call) {
             return (regs[0] == Some(n)
-                && (name == "malloc" || (rust_alloc(name) && regs[1] == Some(1))))
+                && (name == "malloc" || (rust_alloc(name) && regs[1] == Some(align))))
             .then_some(());
         }
         let i = arm::one(im, pc, code, &[None; 32])?;
@@ -606,12 +644,13 @@ fn arm_buffer(im: &Image, g: &Graph, graphs: &BTreeMap<u64, Graph>) -> Option<Mo
         return None;
     }
     let n = imm32(size, 0)?;
-    if imm32(align, 1) != Some(1)
-        || arm_alloc(im, alloc, n).is_none()
+    let stride = imm32(align, 1)?;
+    if !matches!(stride, 1 | 2 | 4 | 8) || n % stride != 0
+        || arm_alloc(im, alloc, n, stride).is_none()
         || !matches!(guard.action, Action::Zero(0, 64, true))
         || !matches!(guard.flow,Flow::Branch(_,t) if ret.next==t)
         || !matches!(ret.flow, Flow::Return)
-        || imm32(erralign, 0) != Some(1)
+        || imm32(erralign, 0) != Some(stride)
         || imm32(errsize, 1) != Some(n)
         || !matches!(&error.flow,Flow::Stop(s) if s.starts_with("no return at"))
     {
@@ -621,12 +660,32 @@ fn arm_buffer(im: &Image, g: &Graph, graphs: &BTreeMap<u64, Graph>) -> Option<Mo
     let mut regs = [None; 32];
     let mut pair = false;
     let mut len = false;
+    let mut vectors = BTreeMap::new();
     for i in ops {
         if !normal(i) {
             return None;
         }
+        if let Some((d, addr)) = i.const_vector {
+            vectors.insert(d, read_only(im, addr, 16)?);
+            continue;
+        }
+        if let Some((d, 0, off)) = i.save_vector {
+            for j in [0,8] {
+                put_bytes(&mut bytes, off.checked_add(j as i64)?, 64, read(vectors.get(&d)?, j, 8)?)?;
+            }
+            continue;
+        }
+        // STP stores two adjacent little-endian 64-bit chunks of the
+        // buffer. Require both values and validate the full write range.
+        if let Some((0, offset, a, b)) = i.pair_write {
+            for (off, r) in [(offset, a), (offset.checked_add(8)?, b)] {
+                let x = if r == 31 { 0 } else { regs[r as usize]? };
+                put_bytes(&mut bytes, off, 64, x)?;
+            }
+            continue;
+        }
         if let Some((19, 0, cap, 0)) = i.pair_write {
-            if pair || regs[cap as usize] != Some(n) {
+            if pair || regs[cap as usize] != Some(n / stride) {
                 return None;
             }
             pair = true;
@@ -636,7 +695,7 @@ fn arm_buffer(im: &Image, g: &Graph, graphs: &BTreeMap<u64, Graph>) -> Option<Mo
             let val = regs[r as usize]?;
             match (base, off, width) {
                 (0, _, _) => put_bytes(&mut bytes, off, width, val)?,
-                (19, 16, 64) if val == n && !len => len = true,
+                (19, 16, 64) if val == n / stride && !len => len = true,
                 _ => return None,
             }
         } else if let Some((r, x)) = i.known.filter(|(r, _)| (8..=18).contains(r)) {
@@ -666,7 +725,7 @@ fn arm_buffer(im: &Image, g: &Graph, graphs: &BTreeMap<u64, Graph>) -> Option<Mo
     if !pair || !len {
         return None;
     }
-    finish(bytes)
+    finish_typed(bytes, stride)
 }
 fn cdecl_buffer(im: &Image, g: &Graph) -> Option<Model> {
     if im.abi != 2 || !(22..=55).contains(&g.map.len()) {
@@ -708,8 +767,8 @@ fn cdecl_buffer(im: &Image, g: &Graph) -> Option<Model> {
     let (true, n) = size.stack_immediate? else {
         return None;
     };
-    if !(1..=128).contains(&n)
-        || align.stack_immediate != Some((true, 1))
+    let (true,stride) = align.stack_immediate? else {return None};
+    if !(1..=128).contains(&n) || !matches!(stride,1|2|4|8) || n % stride != 0
         || !matches!(&test.action,Action::Assign(None,32,Bin(And,a,b),true) if **a==RegIn(0)&&**b==RegIn(0))
         || !matches!(&guard.flow,Flow::Branch(k,t) if condition(k)==Some(4)&&t==*fail)
         || !matches!(output.action, Action::Assign(Some(1), 32, Stack(16), false))
@@ -719,7 +778,7 @@ fn cdecl_buffer(im: &Image, g: &Graph) -> Option<Model> {
         || last.checked_add(3)? != **fail
         || !adjust(errpad, Sub, 8)
         || errsize.stack_immediate != Some((true, n))
-        || erralign.stack_immediate != Some((true, 1))
+        || erralign.stack_immediate != Some((true, stride))
         || !matches!(&error.flow,Flow::Stop(s) if s.starts_with("no return at"))
     {
         return None;
@@ -732,7 +791,7 @@ fn cdecl_buffer(im: &Image, g: &Graph) -> Option<Model> {
         }
         match &i.store {
             Some((0, off, w, K(x))) => put_bytes(&mut bytes, *off, *w, *x)?,
-            Some((1, k @ (0 | 8), 32, K(x))) if *x == n && words.insert(*k) => (),
+            Some((1, k @ (0 | 8), 32, K(x))) if *x == n / stride && words.insert(*k) => (),
             Some((1, 4, 32, RegIn(0))) if words.insert(4) => (),
             _ => return None,
         }
@@ -740,7 +799,7 @@ fn cdecl_buffer(im: &Image, g: &Graph) -> Option<Model> {
     if words.len() != 3 {
         return None;
     }
-    finish(bytes)
+    finish_typed(bytes,stride)
 }
 
 #[cfg(test)]
@@ -857,10 +916,21 @@ mod tests {
         assert_eq!(recover_arm(&words, "__rust_alloc", 5).unwrap(), binary);
     }
     #[test]
+    fn linked_arm_word_buffer_checks_length_in_elements() {
+        let mut words=example_arm();
+        words[6]=0x52800041; // alignment = two
+        words[20]=0x52800040;
+        words[14]=0x52800068; // length and capacity = three
+        let code=recover_arm(&words,"malloc",5).unwrap();
+        assert!(code.contains("Vec<u16>") && code.contains("[25185, 25699, 26213]"),"{code}");
+        words[14]=0x52800088;
+        assert!(recover_arm(&words,"malloc",5).is_none());
+    }
+    #[test]
     fn arm_allocation_requires_a_proven_path() {
         let words = example_arm();
         for (index, replacement) in [
-            (6, 0x52800041),  // unsupported alignment
+            (6, 0x52800041),  // inconsistent alignment
             (8, 0xb5000180),  // inverted null check
             (12, 0xd503201f), // missing bytes
             (24, 0x14000000), // loop
@@ -884,3 +954,20 @@ mod tests {
         assert!(recover_arm(&words[..36], "malloc", 5).is_none());
     }
 }
+
+#[cfg(test)]
+mod typed_buffer_tests {
+    use super::*;
+    #[test]
+    fn typed_words_require_every_byte() {
+        let data = vec![Some(0x11),Some(0x22),Some(0x33),Some(0x44)];
+        assert!(finish_typed(data.clone(),2).unwrap().signature.contains("[8721, 17459]"));
+        assert!(finish_typed(data.clone(),4).unwrap().signature.contains("Vec<u32>"));
+        assert!(finish_typed(data,8).is_none());
+        assert!(finish_typed(vec![Some(0),None],2).is_none());
+    }
+}
+
+#[cfg(test)]
+#[path = "lift_arm_recovery_tests.rs"]
+mod arm_recovery_tests;

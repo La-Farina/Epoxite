@@ -5,7 +5,7 @@ set -euo pipefail
 die(){ printf 'Epoxite test failed. %s\n' "$*" >&2; exit 1; }
 for t in rustc cargo cc strip awk grep mktemp sed realpath; do command -v "$t" >/dev/null || die "Missing $t"; done
 epx=${EPOXITE_BIN:-$HOME/.local/bin/epoxite}
-[[ -x $epx && $("$epx" --version) == 'Epoxite 1.1c' ]] || die 'Install Epoxite 1.1c first.'
+[[ -x $epx && $("$epx" --version) == 'Epoxite 1.3a' ]] || die 'Install Epoxite 1.3a first.'
 epx=$(realpath -- "$epx")
 mkdir -p "$HOME/Downloads"
 work=$(mktemp -d "$HOME/Downloads/epoxite-optimized.XXXXXXXX")
@@ -65,9 +65,10 @@ for name in check checksum choose crunch digest fixed greeting is_small negative
   if grep -Fq "pub fn $ident(" readable.rs; then
     if [[ $name != "$ident" ]]; then echo "use $ident as $name;" >> checked.rs; fi
     if [[ $name == fields ]]; then
-      tag=$(sed -n "s/.*pub fn $ident(.*&\\(Record[0-9A-F]*\\)).*/\\1/p" readable.rs)
-      [[ -n $tag ]] || die 'Missing recovered field layout'
-      echo "fn field_test(x:u32)->u32{fields(&$tag{field_0:x as u8,padding_1:[0],field_2:x as u16,field_4:x})}" >> checked.rs
+      tag=$(awk -v k="$addr" '$1==k{print $2;exit}' grouped/analysis/fields.tsv)
+      [[ $tag =~ ^Record[0-9]*$ ]] || die 'Missing recovered field layout'
+      fields=$(awk -v k="$addr" '$1==k{print $6 ":" ($3==0?"x as u8":$3==1?"[0]":$3==2?"x as u16":"x") ","}' grouped/analysis/fields.tsv)
+      echo "fn field_test(x:u32)->u32{fields(&$tag{$fields})}" >> checked.rs
     fi
   else
     echo "No readable version of $name at $addr on this compiler." >&2
