@@ -47,6 +47,9 @@ pub(crate) fn shapes(code: &str) -> (&'static str, &'static str) {
     if sig.contains(" -> Vec<u") {
         return ("make_words", "buffers");
     }
+    if sig.contains("data: &[u8]") && code.contains("data.iter().fold(") {
+        return ("fold_bytes", "slices");
+    }
     if sig.contains("&[u32]") && code.contains(".iter().fold(") {
         for (op, name) in [("^", "xor_words"), ("&", "and_words"), ("|", "or_words")] {
             if code.contains(&format!("acc {op} item")) {
@@ -414,6 +417,29 @@ pub(crate) fn render(
         names: "address\toriginal\trust_name\tgroup\tnaming\n".into(),
         ..Default::default()
     };
+    if view == View::Clean && !all && src.contains("pub fn main() -> std::io::Result<()> {") {
+        if let Some(app) = super::report::app(b, None, true) {
+            let code = app.source();
+            if typecheck(&code).is_ok() {
+                for (pc, group, name, item) in app.items {
+                    let original = b
+                        .funcs
+                        .iter()
+                        .find(|f| f.address == pc)
+                        .map(ident)
+                        .unwrap_or_default();
+                    writeln!(out.names, "{pc:#x}\t{original}\t{name}\t{group}\tinferred").unwrap();
+                    writeln!(out.parts.entry(group).or_default(), "{item}").unwrap();
+                }
+                out.code = if format {
+                    polish::formatted(&code).unwrap_or(code)
+                } else {
+                    code
+                };
+                return Ok(out);
+            }
+        }
+    }
     let addrs = b
         .funcs
         .iter()
@@ -661,6 +687,16 @@ pub(crate) fn save(b: &BinaryInfo, dest: &Path, view: &Rendered, report: &str) -
             fs::write(
                 stage.join("src/main.rs"),
                 "fn main() { std::process::exit(epoxite_recovered::main()); }\n",
+            )?;
+        }
+        if view
+            .code
+            .lines()
+            .any(|l| l == "pub fn main() -> std::io::Result<()> {")
+        {
+            fs::write(
+                stage.join("src/main.rs"),
+                "fn main() -> std::io::Result<()> { epoxite_recovered::main() }\n",
             )?;
         }
         fs::write(stage.join("Cargo.toml"),"[package]\nname = \"epoxite_recovered\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n")?;

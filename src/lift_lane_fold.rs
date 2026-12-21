@@ -4,6 +4,9 @@
 use super::*;
 #[path = "lift_byte_fold.rs"]
 mod bytes;
+#[path = "lift_intel_fold.rs"]
+mod intel;
+pub(super) use intel::x86_fold;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum Op {

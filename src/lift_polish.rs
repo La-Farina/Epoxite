@@ -272,6 +272,18 @@ pub(super) fn special(text: &str) -> Option<(&'static str, &'static str)> {
             "predicates",
         ));
     }
+    if body.contains("data.iter().filter(|&&byte|") && body.contains(".count()") {
+        let name = if body.contains(r"byte == b'\t'") {
+            "count_tabs"
+        } else if body.contains(r"byte == b'\n'") {
+            "count_newlines"
+        } else if body.contains("byte == needle") {
+            "count_byte"
+        } else {
+            "count_matching"
+        };
+        return Some((name, "slices"));
+    }
     if !body.contains('"') {
         for (expr, name) in [
             ("data.is_ascii()", "is_ascii"),

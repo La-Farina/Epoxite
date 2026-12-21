@@ -1,0 +1,16 @@
+aarch64-1	0x4000e8	frequency
+aarch64-1	0x400118	high
+aarch64-1	0x40013c	newlines
+aarch64-1	0x400160	tabs
+aarch64-2	0x4000e8	frequency
+aarch64-2	0x40039c	high
+aarch64-2	0x400650	newlines
+aarch64-2	0x400904	tabs
+x86_64-s	0x401000	frequency
+x86_64-s	0x40101f	high
+x86_64-s	0x40103d	newlines
+x86_64-s	0x40105b	tabs
+x86_64-2	0x401000	frequency
+x86_64-2	0x4010d0	high
+x86_64-2	0x401190	newlines
+x86_64-2	0x401250	tabs

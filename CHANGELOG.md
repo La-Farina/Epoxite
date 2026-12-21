@@ -2,6 +2,41 @@
 
 [README](README.md) · [Keyboard controls](README.md#terminal-controls) · [All releases](https://github.com/La-Farina/Epoxite/releases)
 
+## [v1.3f](docs/releases/v1.3f.md) · 2026-12-21
+
+- Combine wrapping arithmetic, cancel repeated XOR operands and remove dead accumulator values.
+- Emit loops for repeated stages and split long expressions across helper functions.
+- Replace the token parser with precomputed arithmetic tables for irregular streams.
+- Generate 16 reference cases per arithmetic project and provide an expanded source view.
+
+## [v1.3e](docs/releases/v1.3e.md) · 2026-12-21
+
+- Discover direct callees in flat images and accept explicit function boundaries.
+- Export a Cargo project, checked entry harness, call edges and byte-level gaps.
+- Structure short branch trees and entry loops. Support guarded immutable tables with `--rom`.
+- Add a raw regression suite for AArch64, x86 and x86_64.
+
+## [v1.3d](docs/releases/v1.3d.md) · 2026-12-21
+
+- Recover the entry point, helpers and formatting for a Linux Rust text report.
+- Compare standalone and Cargo output, errors and exit status on 28 cases each.
+- Improve Rust library names, Unicode iterators and debug record layouts.
+
+## [v1.3c](docs/releases/v1.3c.md) · 2026-12-21
+
+- Navigate basic blocks, loop edges, calls and data references from the terminal.
+- Inspect inferred signatures alongside available DWARF records, enum variants and pointers.
+- Recognize common library families and more guarded loops and tagged comparisons.
+- Run `--text` to measure recovery of a stripped file and stdin analysis tool.
+
+## [v1.3b](docs/releases/v1.3b.md) · 2026-12-21
+
+- Compare named and stripped functions with `epoxite diff`. Inspect a pair or export matches and unpaired functions as TSV.
+- Recover more x86_64 byte and word folds, including SSE2 and unrolled loops. Recognize additional scaled expressions in dispatch tables.
+- Recover selected AArch64 NEON and x86_64 SSE2 byte counters as `filter` and `count`.
+- Check 24 stripped x86_64 folds and 16 byte counters on either architecture. The fixtures include their original Rust and cover 288,960 comparisons.
+- Preserve sessions saved by both 1.3a builds.
+
 ## [v1.3a](docs/releases/v1.3a.md) · 2026-12-20
 
 This release includes the 1.2 series changes below and the ARM64 loop fix. On Gentoo Linux with an Apple M2, the release build passed 355 unit tests and all three stripped application checks. The [Frontier results](docs/releases/v1.3a.md#native-arm64-results) cover four optimization levels and record two incompatible signatures in 4,000 function builds.

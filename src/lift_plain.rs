@@ -1292,7 +1292,22 @@ impl Printer {
                     self.value(ret, false)?
                 ))
             }
-            _ => None,
+            If(t,y,n) => {
+                let left=self.value(&t.a,true)?;
+                let right=self.value(&t.b,true)?;
+                let test=if t.signed {format!("({left} as i{}) {} ({right} as i{})",self.w,t.op,self.w)}else{format!("{left} {} {right}",t.op)};
+                let saved=self.labels.clone();
+                let yes=self.body(y)?;
+                self.labels=saved.clone();
+                let no=self.body(n)?;
+                self.labels=saved;
+                let indent=|s:&str|s.replace('\n',"\n    ");
+                if matches!(**y,Exit(_)) && !yes.contains('\n'){
+                    Some(format!("if {test} {{ return {yes}; }}\n    {no}"))
+                }else{
+                    Some(format!("if {test} {{\n        {}\n    }} else {{\n        {}\n    }}",indent(&yes),indent(&no)))
+                }
+            },
         }
     }
 }
@@ -1334,7 +1349,15 @@ pub(super) fn recover(g: &Graph, abi: u8) -> Option<String> {
         loops,
         fuel: 512,
     };
-    let tree = normalize(walk.trace(g.start, State::new(abi, w), 0)?, w)?;
+    // A guard outside a zero-trip loop can have an independent early
+    // return. Normalize each arm under its own guard. Never turn an
+    // unguarded do-while into a zero-trip loop.
+    fn guarded(tree: Tree, w: u8) -> Option<Tree> {
+        if let Some(t) = normalize(tree.clone(), w) {return Some(t)}
+        let If(test, yes, no) = tree else {return None};
+        Some(If(test, Box::new(guarded(*yes,w)?), Box::new(guarded(*no,w)?)))
+    }
+    let tree = guarded(walk.trace(g.start, State::new(abi, w), 0)?, w)?;
     render(tree, w)
 }
 // A parallel update can become two assignments when the second update

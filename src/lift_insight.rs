@@ -1,4 +1,5 @@
-//! Diagnostics use the ordinary coverage report. They never run a supplied program.
+#[path = "lift_navigate.rs"]
+pub(crate) mod navigate;
 use super::*;
 use std::path::Path;
 
@@ -39,7 +40,7 @@ pub(crate) fn stats(report: &str) -> String {
     out
 }
 
-fn name(b: &BinaryInfo, key: &str) -> io::Result<u64> {
+pub(super) fn name(b: &BinaryInfo, key: &str) -> io::Result<u64> {
     let address = key.strip_prefix("0x").and_then(|n| u64::from_str_radix(n,16).ok());
     let mut found = b.funcs.iter()
         .filter(|f| address == Some(f.address) || f.name == key || ident(f) == key);
@@ -124,7 +125,7 @@ pub(crate) fn explain(b: &BinaryInfo, report: &str, addr: u64) -> String {
     out
 }
 
-fn open(path: &str, raw: Option<&str>) -> io::Result<BinaryInfo> {
+pub(super) fn open(path: &str, raw: Option<&str>) -> io::Result<BinaryInfo> {
     let b = crate::machine::input(Path::new(path),raw,0,None)?;
     if b.raw && b.arch == "unknown" {return Err(io::Error::other(crate::machine::HINT));}
     Ok(b)

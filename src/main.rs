@@ -140,11 +140,11 @@ struct Options {
     path_bounds_at: Option<u64>,
     stack_map_at: Option<u64>,
 }
-const VERSION: &str = "1.3a";
+const VERSION: &str = "1.3f";
 
 fn usage() {
     println!("Machine code: epoxite FILE.raw | --hex '89 f8 01 f0 c3' | --bits '10001001 ...'\n  Optional --raw aarch64|x86_64|x86 and --base 0x1000. Text files use .hex or .bits.\n  Raw architecture guesses use return bytes and can be wrong.");
-    println!("Epoxite {VERSION} | inspect, coverage, stats, explain FILE [--function NAME], graph FILE, compare FILE OTHER, label FILE ADDRESS NAME, lift, functions, symbols, strings, decompile FILE [-o DIR], open PATH, verify DIR, config, themes, doctor\nCtrl+P commands / ? help / f functions / , . readable / x hex / Tab pane / Ctrl+O open / Ctrl+G jump");
+    println!("Epoxite {VERSION} | recover FILE -o DIR [--arch CPU --base N --entry N], inspect, coverage, stats, explain FILE [--function NAME], graph FILE, blocks FILE --function KEY, xrefs FILE, libraries FILE [--all], types FILE, compare FILE OTHER, diff OLD NEW [--all|--tsv] [--function KEY [--against KEY]], label FILE ADDRESS NAME, lift, functions, symbols, strings, decompile FILE [-o DIR], open PATH, verify DIR, config, themes, doctor\nCtrl+P commands / ? help / f functions / , . readable / x hex / Tab pane / Ctrl+O open / Ctrl+G jump");
     println!("Epoxite {VERSION} — dependency-free terminal binary inspector / Rust editor\n\n\
 Usage: epoxite [FILE] [OPTIONS]\n\n\
   FILE                 ELF executable, raw binary, PE/Mach-O or text file\n\
@@ -1007,6 +1007,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("recover")){
+        if let Err(e)=lift::flat::run(){eprintln!("epoxite recover: {e}");std::process::exit(1);}
+        return
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--to-rust")) {
         if let Err(error) = to_rust::run(std::env::args_os().skip(2)) {
             eprintln!("epoxite: {error}");

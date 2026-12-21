@@ -323,6 +323,29 @@ fn count_test(mut c: Code) -> Option<String> {
     ))
 }
 pub(super) fn intel(mut c: Code) -> Option<String> {
+    // LEA without a base register, followed by a flag-independent bit mask.
+    if c.matches(&[0x8d, 4]) {
+        let sib = c.u8()?;
+        if sib & 63 != 0x3d {
+            return None;
+        }
+        let scale = 1u32 << (sib >> 6);
+        let bias = c.u32()?;
+        let op = match c.u8()? {
+            0x0d => "|",
+            0x25 => "&",
+            0x35 => "^",
+            _ => return None,
+        };
+        let mask = c.u32()?;
+        c.expect(&[0xc3])?;
+        c.finish()?;
+        let mut x = scaled("x", scale);
+        if bias != 0 {
+            x = format!("({x}).wrapping_add({bias})")
+        }
+        return Some(word(format!("{x} {op} {}", literal(mask))));
+    }
     if let Some(out) = count_test(c) {
         return Some(out);
     }

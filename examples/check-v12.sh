@@ -5,7 +5,7 @@ for tool in rustc strip awk realpath timeout grep sed tee; do
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
 done
 epx=$(realpath -- "${EPOXITE_BIN:-$HOME/.local/bin/epoxite}")
-[[ $("$epx" --version) == "Epoxite 1.3a" ]] || { echo 'Set EPOXITE_BIN to Epoxite 1.3a.' >&2; exit 1; }
+[[ $("$epx" --version) == "Epoxite 1.3f" ]] || { echo 'Set EPOXITE_BIN to Epoxite 1.3f.' >&2; exit 1; }
 mkdir -p "$HOME/Downloads"
 work=$(mktemp -d "$HOME/Downloads/epoxite-recovery.XXXXXXXX")
 cd "$work"

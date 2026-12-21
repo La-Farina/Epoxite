@@ -20,6 +20,8 @@ fn standalone(path: &Path) -> io::Result<String> {
     if let Some(source) = matched { return Ok(source); }
 
     let binary = crate::binary::BinaryInfo::open(path, None, 0)?;
+    if binary.raw{return crate::lift::flat::standalone(binary);}
+    if let Some(s)=crate::lift::report::standalone(&binary){return Ok(s);}
     let (source, _) = binary.generated_source();
     if !source.contains("pub fn main() -> i32 {") && !source.contains("pub mod epoxite_byte_summary_main {") {
         if let Some(program) = crate::lift::simple_program(&binary) {

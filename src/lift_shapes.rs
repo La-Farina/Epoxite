@@ -14,7 +14,11 @@ pub(super) fn data(im: &Image, g: &Graph) -> Option<String> {
         return None;
     }
     if g.map.values().any(|i| i.table.is_some()) {
-        if let Some((code, ..)) = lookup(im, g, g.map.values().map(|i| i.next).max()?) {
+        let end=if im.b.raw && im.b.format=="Flat ROM" {
+            let f=im.b.funcs.iter().find(|f| f.address==g.start)?;
+            f.address.checked_add(f.size as u64)?
+        }else{g.map.values().map(|i| i.next).max()?};
+        if let Some((code, ..)) = lookup(im,g,end) {
             return Some(code);
         }
     }
@@ -130,7 +134,7 @@ pub(super) fn tables(im: &Image, g: &mut Graph, end: u64) {
     }
 }
 fn lookup(im: &Image, g: &Graph, end: u64) -> Option<(String, u64, u8, Vec<u64>)> {
-    if im.b.raw
+    if (im.b.raw && im.b.format!="Flat ROM")
         || g.map.len() > 24
         || g.map
             .values()

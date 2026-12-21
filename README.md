@@ -2,13 +2,33 @@
 
 **Inspect a binary and edit the Rust recovered from it, side by side in your terminal.**
 
-[Install](#install) · [First session](#first-session) · [Keys](#terminal-controls) · [CLI reference](#command-reference) · [What’s new in v1.3a](docs/releases/v1.3a.md) · [Update log](CHANGELOG.md)
+[Install](#install) · [First session](#first-session) · [Keys](#terminal-controls) · [CLI reference](#command-reference) · [What’s new in v1.3f](docs/releases/v1.3f.md) · [Update log](CHANGELOG.md)
 
 ![Epoxite shows the bytes of a Fibonacci executable on the left, its editable Rust in the center, and the function list and files on the right](docs/screenshots/workspace.png)
 
 Epoxite is an experimental decompiler and editor for Linux ELF files, raw machine code, hex and binary digits. Its Rust recovery supports subsets of AArch64, x86_64 and 32-bit x86. Recovery depends on the instructions and metadata in each input. Epoxite has no third-party Rust crate dependencies.
 
-**[v1.3a](docs/releases/v1.3a.md)** recovers more AArch64 vector loops as Rust `fold` expressions. It also follows direct tail calls, reconstructs nested records and recognizes argument checks and single-byte file reads in selected Linux programs.
+**[v1.3f](docs/releases/v1.3f.md)** simplifies AArch64 arithmetic streams, folds repeated blocks into loops and emits input-specific tests. Use `--expand` to see the individual Rust expressions even for large streams.
+
+```bash
+epoxite recover arithmetic.bits --arch aarch64 --expand --strict -o optimized
+cargo test --offline --manifest-path optimized/Cargo.toml
+less optimized/analysis/expanded.rs
+```
+
+**[v1.3e](docs/releases/v1.3e.md)** follows direct calls from a raw entry point and exports a checked Rust library, optional readable functions and a byte coverage map. A generated test harness is available when the entry path has no known gaps.
+
+```bash
+epoxite recover firmware.bin --arch aarch64 --base 0x8000 --entry 0x8000 -o recovered
+epoxite recover code.hex --arch x86_64 --sweep -o recovered-hex
+epoxite recover code.bits --arch x86 -o recovered-bits
+```
+
+**[v1.3d](docs/releases/v1.3d.md)** recovers a complete file-or-stdin text report on supported Linux builds. Use `epoxite --to-rust FILE -o recovered.rs` for one source file or `epoxite clean FILE -o project` for a runnable Cargo export. Test the included example with `bash upgrade-epoxite-v1.3d.sh --text`.
+
+**[v1.3c](docs/releases/v1.3c.md)** adds a selectable block graph, cross-references, library call categories, debug type inspection and guarded-loop recovery. Press **Ctrl+P** and choose **Blocks** to explore the current function.
+
+**[v1.3b](docs/releases/v1.3b.md)** adds `epoxite diff` to compare functions across two builds. It also recovers more x86_64 loops over byte and word slices and recognizes [byte counters](docs/releases/v1.3b.md#count-matching-bytes) on AArch64 and x86_64.
 
 Press **Ctrl+P** and choose **Call links** to follow a call, **Explain function** to see a recovery decision or **Label function** to name a stripped function. The screenshots show the v1.1c palette retained in this release.
 
@@ -18,11 +38,10 @@ Press **Ctrl+P** and choose **Call links** to follow a call, **Explain function*
 
 Use a recent stable Rust toolchain, Cargo, a system linker and a Unix terminal with `stty`.
 
-**Offline installer** · Download [install-epoxite-v1.3a.sh](https://github.com/La-Farina/Epoxite/releases/download/v1.3a/install-epoxite-v1.3a.sh) and [SHA256SUMS](https://github.com/La-Farina/Epoxite/releases/download/v1.3a/SHA256SUMS) to the same folder. Run these commands there to verify the file, build from the bundled source and install it for your user.
+**Offline installer** · If you have the 1.3f source installer, run it from your download directory. It builds and tests the bundled code and saves a restore script before replacing an existing installation.
 
 ```bash
-sha256sum -c SHA256SUMS
-bash install-epoxite-v1.3a.sh
+bash upgrade-epoxite-v1.3f.sh
 "$HOME/.local/bin/epoxite" doctor
 ```
 
@@ -111,6 +130,17 @@ The generated count includes partial translations. Use `--app-only` to hide reco
 
 `epoxite verify` runs offline Cargo checks. Compilation checks Rust types and syntax. Compare outputs on representative inputs to check behavior. Inspect recovered code before running it and use Cargo only on trusted projects, since build scripts and procedural macros can run code.
 
+## Compare builds
+
+Run these commands from the source folder. The sample functions were compiled at different optimization levels and stripped of their names.
+
+```sh
+epoxite diff benchmarks/folds/level-1.elf benchmarks/folds/level-2.elf
+epoxite diff benchmarks/folds/level-1.elf benchmarks/folds/level-2.elf --function 0x401150
+```
+
+The second command shows how a function moved to `0x401180`. Check the two Rust bodies alongside the byte and recovery status columns. Matching text alone cannot establish equal behavior. See [pairing rules and limitations](docs/releases/v1.3b.md#compare-two-builds).
+
 ## Machine code
 
 These examples recover the same wrapping addition from three instruction sets. Keep the bytes in file order. The launcher and command palette also accept **Paste hex** and **Paste bits**.
@@ -187,6 +217,12 @@ For rows beginning with `FILE`, put `epoxite` before your input path. Function a
 | `epoxite stats FILE` | Count high-level, register, partial and skipped functions by role. |
 | `epoxite explain FILE [--function NAME]` | Inspect recovery decisions, reasons and call edges. |
 | `epoxite graph FILE [--function NAME]` | List decoded calls and tail transfers. |
+| `epoxite blocks FILE --function KEY [--dot]` | Explore basic blocks and loop depth, or export Graphviz DOT. |
+| `epoxite xrefs FILE [--function KEY] [--to ADDRESS]` | Find callers, destinations and references to static data. |
+| `epoxite libraries FILE [--function KEY]` | Categorize recognized library calls using available names. |
+| `epoxite types FILE [--function KEY]` | Inspect inferred signatures and local DWARF types. |
+| `epoxite diff OLD NEW [--all] [--tsv]` | Compare functions by symbol, machine bytes or readable Rust. Export all rows with `--tsv`. |
+| `epoxite diff OLD NEW --function KEY [--against NEW_KEY]` | Print both recoveries for an automatic or manually selected pair. |
 | `epoxite compare FILE OTHER` | Compare two coverage summaries, or compare the clean export with a saved .rs file. |
 | `epoxite label FILE ADDRESS NAME` | Save a local label. Use a dash to clear it. |
 | `epoxite coverage FILE` | Show readable, register, partial and skipped ranges with diagnostics and roles. |
@@ -296,6 +332,8 @@ Get addresses from `epoxite functions FILE`. On supported instructions, `--path-
 | Quit prompt | s saves and exits, d or q discards, Esc cancels |
 
 ## Benchmarks
+
+On Linux x86_64 with Rust 1.98.1, [1.3b](docs/releases/v1.3b.md#frontier-results) passed 3,998 of 4,000 Frontier function builds. At optimization level 2 the score rose from 799 to 999 out of 1,000 for the same seed. The two incompatible builds returned a constant with no visible input. Try `bash examples/check-v13b.sh` for the portable AArch64 and x86_64 regression suite.
 
 On an Apple M2 running Gentoo Linux, v1.3a passed 355 unit tests and all three stripped application tests. For seed `254372535100671`, it passed 1,000 of 1,000 Frontier targets at Rust optimization levels `1` and `s` and 999 at levels `2` and `3`. Both optimized builds lost the same slice parameter. No compared function returned a wrong result. The workload covers selected patterns and does not predict recovery rates for other programs.
 

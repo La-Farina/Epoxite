@@ -109,6 +109,8 @@ pub(super) fn args() -> Result<Vec<String>, String> {
             crate::labels::set(&b,addr,&a[3]).map_err(|e|e.to_string())?;
             println!("Updated local label at {addr:#x}.");
         }
+        "blocks" | "xrefs" | "libraries" | "types" => crate::lift::insight::navigate::command(&a).map_err(|e|e.to_string())?,
+        "diff" => crate::lift::diff::command(&a).map_err(|e|e.to_string())?,
         "stats" | "graph" | "explain" | "compare" => {
             crate::lift::insight::command(&a).map_err(|e| e.to_string())?;
         }
@@ -133,7 +135,7 @@ pub(super) fn args() -> Result<Vec<String>, String> {
     Ok(vec!["--desk-done".into()])
 }
 const HOME:&str="Open file   Ctrl+O\nOpen project\nOpen raw bytes\nPaste hex\nPaste bits\nRecent files\nSettings\nKeyboard shortcuts\nQuit";
-const ACTIONS:&str="Open file   Ctrl+O\nOpen project\nOpen raw bytes\nPaste hex\nPaste bits\nRecent files\nGo to line or address   Ctrl+G\nFunctions   f\nNext readable function   .\nPrevious readable function   ,\nToggle readable list   g\nToggle hex grid   x\nStrings\nELF dependencies\nCalls\nCall links\nExplain function\nLabel function\nRecovery stats\nRecovery details\nFind in folder   Ctrl+F\nFind references in buffer\nGo to definition\nRename identifier (text)\nReplace all\nMatch bracket\nToggle fold\nToggle line wrap   z\nToggle bookmark\nBookmarks\nComment line\nCompare with generated Rust\nFormat with rustfmt\nCargo check (trusted project only)\nTabs\nBack\nForward\nResize panels\nCycle theme\nSettings\nKeyboard shortcuts\nSave   s\nQuit";
+const ACTIONS:&str="Open file   Ctrl+O\nOpen project\nOpen raw bytes\nPaste hex\nPaste bits\nRecent files\nGo to line or address   Ctrl+G\nFunctions   f\nNext readable function   .\nPrevious readable function   ,\nToggle readable list   g\nToggle hex grid   x\nStrings\nELF dependencies\nCalls\nCall links\nBlocks\nCross references\nLibrary calls\nExplain function\nLabel function\nRecovery stats\nRecovery details\nFind in folder   Ctrl+F\nFind references in buffer\nGo to definition\nRename identifier (text)\nReplace all\nMatch bracket\nToggle fold\nToggle line wrap   z\nToggle bookmark\nBookmarks\nComment line\nCompare with generated Rust\nFormat with rustfmt\nCargo check (trusted project only)\nTabs\nBack\nForward\nResize panels\nCycle theme\nSettings\nKeyboard shortcuts\nSave   s\nQuit";
 const HELP:&str="Ctrl+P   Search commands\nCtrl+O   Open file\nCtrl+G   Jump to line or 0x address\nCtrl+F   Search explorer folder\nf        Functions with Rust preview\nTab      Change filter in Functions\n← →      Page the Rust preview\n, .      Previous / next readable function\ng        Toggle readable list\nx        Hex grid / binary bits\nn N      Next / previous Rust search hit\nz        Toggle line wrap in Rust\nv        Binary / assembly\nTab      Next pane\n1 2 3    Assembly / Rust / Files\n! @ #    Fullscreen pane\nh j k l  Move • h/l change ASM function\nEnter    Open, jump to Rust or follow name\nw Esc    Start / stop editing\ns q      Save / quit\n/        Search active pane\n?        Help or search file contents in Files\nc p C    Copy / paste / copy path\nU R      Undo / redo (Ctrl+Z / Ctrl+Y)\nt        Toggle trash\nn N      New file / folder\nd D      Trash / permanent delete in Files\nb        Bookmark line\n[ ]      Back / forward\nDrag     Copy text from one line";
 #[derive(Default)]
 pub(super) struct Desk {
@@ -278,7 +280,7 @@ fn identity(b: &BinaryInfo) -> String {
 fn same_session(b: &BinaryInfo, key: &str) -> bool {
     // The local 1.1c preview also used this cursor and bookmark format. Keep generated-code
     // caches version-specific so that a new release always recomputes them.
-    [env!("CARGO_PKG_VERSION"), "1.1b", "1.1c", "1.1.0-beta.2", "1.2.0-alpha.1", "1.2.0-alpha.2", "1.2.0-alpha.3", "1.2.0-beta.1", "1.2.0-beta.2", "1.2.0-beta.3", "1.2.0-beta.4", "1.2.0-beta.5", "1.2.0-beta.5+arm64.1", "1.2.0-beta.5+arm64.2", "1.3.0-alpha.1", "1.1a", "1.0h"].iter().any(|v| identity_for(b, v) == key)
+    [env!("CARGO_PKG_VERSION"), "1.1b", "1.1c", "1.1.0-beta.2", "1.2.0-alpha.1", "1.2.0-alpha.2", "1.2.0-alpha.3", "1.2.0-beta.1", "1.2.0-beta.2", "1.2.0-beta.3", "1.2.0-beta.4", "1.2.0-beta.5", "1.2.0-beta.5+arm64.1", "1.2.0-beta.5+arm64.2", "1.3.0-alpha.1", "1.3.0-alpha.1+arm64.1", "1.3.0-beta.1", "1.3.0-beta.2", "1.3.0-beta.3", "1.3.0-beta.4", "1.1a", "1.0h"].iter().any(|v| identity_for(b, v) == key)
 }
 fn identity_for(b: &BinaryInfo, version: &str) -> String {
     let mut h = DefaultHasher::new();
@@ -713,7 +715,7 @@ impl App {
                 self.ui.labels=crate::labels::set(b,addr,arg.trim())?;
                 self.status=format!("Saved local label change at {addr:#x}");
             }
-            "Call links" => {
+            "Call links" | "Blocks" | "Cross references" | "Library calls" => {
                 let address = arg.split_whitespace().next().ok_or(io::Error::other("Missing address"))?;
                 self.execute("Line or 0x address", address, 0)?;
             }
@@ -1008,6 +1010,13 @@ impl App {
             }
             "Functions" => self.browse_functions()?,
             "Label function" => self.ui.input("Function label (- clears)"),
+            "Blocks" | "Cross references" | "Library calls" => {
+                let b=self.bin.as_ref().ok_or(io::Error::other("Open a binary first"))?;
+                let addr=b.funcs.get(self.func_index).map(|f| f.address);
+                let items=crate::lift::insight::navigate::rows(b,cmd,if cmd=="Library calls"{None}else{addr})?;
+                if items.is_empty(){ self.status="No matching references in decoded code".into(); }
+                else{self.ui.show(cmd,items);}
+            }
             "Call links" | "Explain function" | "Recovery stats" => {
                 let b = self.bin.as_ref().ok_or(io::Error::other("Open a binary first"))?;
                 let addr = b.funcs.get(self.func_index).ok_or(io::Error::other("No function selected"))?.address;
@@ -1345,7 +1354,7 @@ mod tests {
     fn previous_sessions_only_match_the_same_input() {
         let mut b = BinaryInfo::open(Path::new("examples/add.raw"), Some("x86_64"), 0).unwrap();
         assert!(same_session(&b, &identity(&b)));
-        for v in ["1.1b", "1.1c", "1.1.0-beta.2", "1.2.0-alpha.1", "1.2.0-alpha.2", "1.2.0-alpha.3", "1.2.0-beta.1", "1.2.0-beta.2", "1.2.0-beta.3", "1.2.0-beta.4", "1.2.0-beta.5", "1.2.0-beta.5+arm64.1", "1.2.0-beta.5+arm64.2", "1.3.0-alpha.1", "1.1a", "1.0h"] {
+        for v in ["1.1b", "1.1c", "1.1.0-beta.2", "1.2.0-alpha.1", "1.2.0-alpha.2", "1.2.0-alpha.3", "1.2.0-beta.1", "1.2.0-beta.2", "1.2.0-beta.3", "1.2.0-beta.4", "1.2.0-beta.5", "1.2.0-beta.5+arm64.1", "1.2.0-beta.5+arm64.2", "1.3.0-alpha.1", "1.3.0-alpha.1+arm64.1", "1.3.0-beta.1", "1.3.0-beta.2", "1.3.0-beta.3", "1.3.0-beta.4", "1.1a", "1.0h"] {
             let key = identity_for(&b, v);
             assert!(same_session(&b, &key));
             assert_ne!(key, identity(&b));
@@ -1376,7 +1385,7 @@ mod screen_checks {
                 let rows = (0..h).map(|i| s.row_text(i)).collect::<Vec<_>>().join("\n");
                 let large = w >= 67 && h >= 24;
                 assert_eq!(rows.contains("██████████"), large, "{w}x{h}");
-                assert_eq!(rows.contains("Epoxite  1.3a"), !large, "{w}x{h}");
+                assert_eq!(rows.contains("Epoxite  1.3f"), !large, "{w}x{h}");
                 for item in HOME.lines() {
                     let action = item.split("   ").next().unwrap();
                     assert!(rows.contains(action), "{w}x{h} missing {action}");
@@ -1403,9 +1412,9 @@ mod screen_checks {
                     let s = app.canvas(w, h);
                     let rows = (0..h).map(|row| s.row_text(row)).collect::<Vec<_>>().join("\n");
                     let label = if title == "Welcome" && w >= chrome::LOGO_WIDTH && h >= 21 {
-                        "Binary to Rust   /   v1.3a"
+                        "Binary to Rust   /   v1.3f"
                     } else if title == "Welcome" {
-                        "Epoxite  1.3a"
+                        "Epoxite  1.3f"
                     } else {
                         title
                     };

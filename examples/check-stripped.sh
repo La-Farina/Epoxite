@@ -5,7 +5,7 @@ set -euo pipefail
 die(){ printf 'Epoxite test failed. %s\n' "$*" >&2; exit 1; }
 for t in rustc cargo cc strip awk grep mktemp sed realpath; do command -v "$t" >/dev/null || die "Missing $t"; done
 epx=${EPOXITE_BIN:-$HOME/.local/bin/epoxite}
-[[ -x $epx && $("$epx" --version) == 'Epoxite 1.3a' ]] || die 'Install Epoxite 1.3a first.'
+[[ -x $epx && $("$epx" --version) == 'Epoxite 1.3f' ]] || die 'Install Epoxite 1.3f first.'
 epx=$(realpath -- "$epx")
 mkdir -p "$HOME/Downloads"
 work=$(mktemp -d "$HOME/Downloads/epoxite-stripped.XXXXXXXX")

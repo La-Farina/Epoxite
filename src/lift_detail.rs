@@ -16,6 +16,10 @@ mod dispatch;
 mod cases;
 #[path = "lift_modulo.rs"]
 mod modulo;
+#[path = "lift_guards.rs"]
+mod guards;
+#[path = "lift_byte_count.rs"]
+mod byte_count;
 #[path = "lift_lane_fold.rs"]
 mod lane_fold;
 #[path = "lift_float.rs"]
@@ -515,6 +519,15 @@ pub(super) fn infer(im: &Image, f: &Function, g: &Graph) -> Option<Model> {
         return None;
     }
     let code = Code { bytes: data, at: 0 };
+    if im.abi == 1 {
+        if let Some(sig) = guards::intel(f.address, code) {return Some(Model::new(sig,"guarded scalar or tagged record comparison"));}
+        if let Some(sig) = byte_count::intel(im, f.address, code) {
+            return Some(Model::new(sig, "checked byte count and scalar exit"));
+        }
+        if let Some((sig, proof)) = lane_fold::x86_fold(im, f.address, code) {
+            return Some(Model::new(sig, proof));
+        }
+    }
     if let Some(sig) = modulo::infer(g, im.abi, code) {
         return Some(Model::new(sig, "full residue-domain dispatch"));
     }
@@ -530,6 +543,10 @@ pub(super) fn infer(im: &Image, f: &Function, g: &Graph) -> Option<Model> {
                 .chunks_exact(4)
                 .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
                 .collect();
+            if let Some(sig) = guards::arm(f.address,&a) {return Some(Model::new(sig,"guarded scalar or tagged record comparison"));}
+            if let Some(sig) = byte_count::arm(&a) {
+                return Some(Model::new(sig, "checked byte count and scalar exit"));
+            }
             if let Some(sig) = lane_fold::infer(im, f.address, &a) {
                 return Some(Model::new(sig, "seeded NEON and scalar fold with matching lane updates"));
             }
